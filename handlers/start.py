@@ -1,48 +1,50 @@
 import asyncio
 import logging
 import re
-import aiohttp
-from aiogram import Router, F
-from aiogram.filters import CommandStart
-from aiogram.types import Message, BufferedInputFile
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import StatesGroup, State
 
+import aiohttp
+from aiogram import F, Router
+from aiogram.filters import CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
+
+from database import (
+    _get_conn,
+    get_lot_by_number,
+    get_user_favorites,
+    save_lot_file_id,
+    track_user,
+)
 from keyboards import (
-    MENU_BUTTON_TEXTS,
     AUCTION_LABELS,
-    main_menu_kb,
-    lot_buttons_kb,
+    MENU_BUTTON_TEXTS,
     lead_manager_kb,
-)
-from texts import (
-    WELCOME_TEXT,
-    HOW_IT_WORKS_TEXT,
-    format_rich_lot_card,
-    format_calc_breakdown,
-)
-from services.parser import (
-    filter_live_lots,
-    build_lot_direct_url,
-    fetch_lot_by_url_or_code,
-    parse_lot_link_or_code,
+    lot_buttons_kb,
+    main_menu_kb,
 )
 from services.calculator import (
     calculate_ukraine_turnkey,
-    estimate_turnkey_usd,
     estimate_bidfax_avg_sold,
+    estimate_turnkey_usd,
 )
-from database import (
-    get_lot_by_number,
-    save_lot_file_id,
-    get_user_favorites,
-    _connect,
+from services.parser import (
+    build_lot_direct_url,
+    fetch_lot_by_url_or_code,
+    filter_live_lots,
+    parse_lot_link_or_code,
+)
+from texts import (
+    HOW_IT_WORKS_TEXT,
+    WELCOME_TEXT,
+    format_calc_breakdown,
+    format_rich_lot_card,
 )
 
 router = Router()
 
 
-class CalcStates(StatesGroup):
+class QuickCalcStates(StatesGroup):
     price = State()
     year = State()
     volume = State()
@@ -59,7 +61,7 @@ def _find_lot_in_db(query: str) -> dict | None:
     lot = get_lot_by_number(clean)
     if lot:
         return lot
-    with _connect() as conn:
+    with _get_conn() as conn:
         row = conn.execute(
             "SELECT * FROM lots WHERE UPPER(COALESCE(vin, '')) = ? LIMIT 1",
             (clean,),
@@ -132,7 +134,12 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
                             return
                         logging.warning("downloaded image too small (lot=%s, bytes=%s)", lot_num, len(img_bytes))
                     else:
-                        logging.warning("image download bad status/type (lot=%s, status=%s, ctype=%s)", lot_num, resp.status, ctype)
+                        logging.warning(
+                            "image download bad status/type (lot=%s, status=%s, ctype=%s)",
+                            lot_num,
+                            resp.status,
+                            ctype,
+                        )
         except Exception as exc:
             logging.warning("image download failed (lot=%s, url=%s): %s", lot_num, photo_url, exc)
     else:
@@ -144,18 +151,21 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
+    await asyncio.to_thread(track_user, message.from_user)
     await message.answer(WELCOME_TEXT, reply_markup=main_menu_kb())
 
 
 @router.message(F.text == "ℹ️ Як ми працюємо")
 async def cmd_how_we_work(message: Message, state: FSMContext) -> None:
     await state.clear()
+    await asyncio.to_thread(track_user, message.from_user)
     await message.answer(HOW_IT_WORKS_TEXT, reply_markup=main_menu_kb())
 
 
 @router.message(F.text == "🔥 Гарячі лоти дня")
 async def cmd_hot_lots(message: Message, state: FSMContext) -> None:
     await state.clear()
+    await asyncio.to_thread(track_user, message.from_user)
     await message.answer("🔥 Підбираю актуальні лоти на торгах...")
     lots = await filter_live_lots({"brand": "TESLA", "sale_window": "TODAY"})
     if not lots:
@@ -168,6 +178,7 @@ async def cmd_hot_lots(message: Message, state: FSMContext) -> None:
         )
         return
 
+    uid = message.from_user.id if message.from_user else None
     for lot in lots[:3]:
         lot_linked = dict(lot)
         lot_linked["url"] = build_lot_direct_url(lot_linked)
@@ -180,14 +191,16 @@ async def cmd_hot_lots(message: Message, state: FSMContext) -> None:
             format_rich_lot_card(lot_linked, turnkey_usd=turnkey)
             + f"\n📊 <b>Середня ціна таких авто на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
         )
-        kb = lot_buttons_kb(lot_linked, bidfax_url=bidfax_url)
+        kb = lot_buttons_kb(lot_linked, bidfax_url=bidfax_url, user_id=uid)
         await _send_lot_message(message, lot_linked, caption, kb)
 
 
 @router.message(F.text == "⭐ Обране")
 async def cmd_favorites(message: Message, state: FSMContext) -> None:
     await state.clear()
-    fav_lots = await asyncio.to_thread(get_user_favorites, message.from_user.id)
+    uid = message.from_user.id if message.from_user else 0
+    await asyncio.to_thread(track_user, message.from_user)
+    fav_lots = await asyncio.to_thread(get_user_favorites, uid)
     if not fav_lots:
         await message.answer(
             "⭐ У вас поки немає збережених автомобілів.\n"
@@ -208,23 +221,12 @@ async def cmd_favorites(message: Message, state: FSMContext) -> None:
             format_rich_lot_card(lot_linked, turnkey_usd=turnkey)
             + f"\n📊 <b>Середня ціна таких авто на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
         )
-        kb = lot_buttons_kb(lot_linked, bidfax_url=bidfax_url)
+        kb = lot_buttons_kb(lot_linked, bidfax_url=bidfax_url, user_id=uid)
         await _send_lot_message(message, lot_linked, caption, kb)
 
 
-@router.message(F.text == "🧮 Калькулятор розмитнення")
-async def cmd_calc_start(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await state.set_state(CalcStates.price)
-    await message.answer(
-        "🧮 <b>Калькулятор вартості авто в Україні</b>\n\n"
-        "Крок 1 з 3 · Введіть ціну авто на аукціоні в <b>USD ($)</b> (наприклад: <b>8500</b>) "
-        "або надішліть <b>посилання / номер лоту</b>:",
-    )
-
-
-@router.message(CalcStates.price, ~F.text.in_(MENU_BUTTON_TEXTS))
-async def calc_step_price(message: Message, state: FSMContext) -> None:
+@router.message(QuickCalcStates.price, ~F.text.in_(MENU_BUTTON_TEXTS))
+async def quick_calc_step_price(message: Message, state: FSMContext) -> None:
     raw_text = (message.text or "").strip()
     if "http://" in raw_text or "https://" in raw_text or re.fullmatch(r"\d{6,10}", raw_text):
         lot = await fetch_lot_by_url_or_code(raw_text)
@@ -251,26 +253,26 @@ async def calc_step_price(message: Message, state: FSMContext) -> None:
         )
         return
     await state.update_data(price=int(digits))
-    await state.set_state(CalcStates.year)
+    await state.set_state(QuickCalcStates.year)
     await message.answer("Крок 2 з 3 · Введіть <b>рік випуску</b> автомобіля (наприклад: <b>2021</b>):")
 
 
-@router.message(CalcStates.year, ~F.text.in_(MENU_BUTTON_TEXTS))
-async def calc_step_year(message: Message, state: FSMContext) -> None:
+@router.message(QuickCalcStates.year, ~F.text.in_(MENU_BUTTON_TEXTS))
+async def quick_calc_step_year(message: Message, state: FSMContext) -> None:
     digits = re.sub(r"[^\d]", "", message.text or "")
     year = int(digits) if digits else 2021
     if year < 1990 or year > 2026:
         await message.answer("Введіть коректний рік випуску від 1990 до 2026 (наприклад: <b>2021</b>):")
         return
     await state.update_data(year=year)
-    await state.set_state(CalcStates.volume)
+    await state.set_state(QuickCalcStates.volume)
     await message.answer(
         "Крок 3 з 3 · Введіть <b>об'єм двигуна в літрах</b> (наприклад: <b>2.0</b>) або напишіть <b>електро</b>:",
     )
 
 
-@router.message(CalcStates.volume, ~F.text.in_(MENU_BUTTON_TEXTS))
-async def calc_step_volume(message: Message, state: FSMContext) -> None:
+@router.message(QuickCalcStates.volume, ~F.text.in_(MENU_BUTTON_TEXTS))
+async def quick_calc_step_volume(message: Message, state: FSMContext) -> None:
     raw = (message.text or "").strip().lower()
     data = await state.get_data()
     price = int(data.get("price", 8000))
@@ -300,21 +302,12 @@ async def calc_step_volume(message: Message, state: FSMContext) -> None:
     await message.answer(text, reply_markup=kb)
 
 
-@router.message(F.text == "🔍 Перевірка VIN / Лоту")
-async def cmd_lookup_start(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await state.set_state(LookupStates.query)
-    await message.answer(
-        "🔍 <b>Пошук за посиланням, VIN-кодом або номером лоту</b>\n\n"
-        "Надішліть <b>посилання на лот</b>, <b>VIN-код</b> (17 символів) або <b>номер лоту</b> з аукціону:",
-    )
-
-
 @router.message(LookupStates.query, ~F.text.in_(MENU_BUTTON_TEXTS))
 async def cmd_lookup_result(message: Message, state: FSMContext) -> None:
     raw_query = (message.text or "").strip()
     query = raw_query.upper()
     await state.clear()
+    uid = message.from_user.id if message.from_user else None
 
     if not query:
         await message.answer("Будь ласка, введіть коректне посилання, VIN-код або номер лоту.")
@@ -347,7 +340,7 @@ async def cmd_lookup_result(message: Message, state: FSMContext) -> None:
         + format_rich_lot_card(found, turnkey_usd=turnkey)
         + f"\n📊 <b>Середня ціна таких авто на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
     )
-    kb = lot_buttons_kb(found, bidfax_url=bidfax_url)
+    kb = lot_buttons_kb(found, bidfax_url=bidfax_url, user_id=uid)
     await _send_lot_message(message, found, caption, kb)
 
 
