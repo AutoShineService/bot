@@ -2,50 +2,51 @@ import asyncio
 import html
 import logging
 import re
-import aiohttp
-from aiogram import Router, F
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, BufferedInputFile
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import StatesGroup, State
 
-from config import ADMIN_ID, NOTIFY_USERNAMES, NOTIFY_IDS
+import aiohttp
+from aiogram import F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, Message
+
+from config import ADMIN_ID, NOTIFY_IDS, NOTIFY_USERNAMES
+from database import (
+    get_lot_by_number,
+    get_recipient_ids_by_usernames,
+    log_user_search,
+    save_lot_file_id,
+    toggle_favorite,
+    track_user,
+)
 from keyboards import (
-    MENU_BUTTON_TEXTS,
     AUCTION_LABELS,
+    MENU_BUTTON_TEXTS,
     SALE_WINDOW_LABELS,
     auction_kb,
     brands_kb,
-    models_kb,
-    years_kb,
-    sale_window_kb,
-    engine_kb,
     drive_kb,
-    mileage_kb,
-    price_kb,
-    lot_buttons_kb,
+    engine_kb,
     lead_manager_kb,
+    lot_buttons_kb,
+    mileage_kb,
+    models_kb,
     not_found_kb,
-)
-from texts import build_filter_summary, format_rich_lot_card, format_calc_breakdown
-from services.parser import (
-    filter_live_lots,
-    build_direct_auction_url,
-    build_bidfax_search_url,
-    build_lot_direct_url,
-    fetch_lot_by_url_or_code,
+    price_kb,
+    sale_window_kb,
+    years_kb,
 )
 from services.calculator import (
-    estimate_turnkey_usd,
     calculate_ukraine_turnkey,
     estimate_bidfax_avg_sold,
+    estimate_turnkey_usd,
 )
-from database import (
-    save_lot_file_id,
-    get_lot_by_number,
-    toggle_favorite,
-    log_user_search,
-    get_recipient_ids_by_usernames,
+from services.parser import (
+    build_bidfax_search_url,
+    build_direct_auction_url,
+    build_lot_direct_url,
+    filter_live_lots,
 )
+from texts import build_filter_summary, format_calc_breakdown, format_rich_lot_card
 
 router = Router()
 
@@ -135,7 +136,12 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
                             return
                         logging.warning("downloaded image too small (lot=%s, bytes=%s)", lot_num, len(img_bytes))
                     else:
-                        logging.warning("image download bad status/type (lot=%s, status=%s, ctype=%s)", lot_num, resp.status, ctype)
+                        logging.warning(
+                            "image download bad status/type (lot=%s, status=%s, ctype=%s)",
+                            lot_num,
+                            resp.status,
+                            ctype,
+                        )
         except Exception as exc:
             logging.warning("image download failed (lot=%s, url=%s): %s", lot_num, photo_url, exc)
     else:
@@ -144,9 +150,10 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
     await message.answer(caption, reply_markup=kb)
 
 
-@router.message(F.text.in_(["🚗 Шукати авто", "🔍 Підібрати авто"]))
+@router.message(F.text.in_(["🚗 Шукати авто", "🔍 Підібрати авто", "🔍 Підбір авто"]))
 async def step_1_auction(message: Message, state: FSMContext) -> None:
     await state.clear()
+    await asyncio.to_thread(track_user, message.from_user)
     await state.set_state(WizardFilter.auction)
     await message.answer(
         "Крок 1 з 9 · Оберіть аукціон та країну, де шукаємо авто (<b>США 🇺🇸</b> або <b>Канада 🇨🇦</b>):",
@@ -406,6 +413,7 @@ async def _execute_search(message: Message, state: FSMContext, edit_header: bool
         f"Кнопка аукціону веде одразу на картку конкретного лоту (для перегляду закритих даних на аукціоні може бути потрібна авторизація), а Bidfax — на пошук таких авто."
     )
 
+    uid = message.chat.id
     for lot in shown:
         lot_linked, bidfax_url = _attach_target_links(lot)
         turnkey = estimate_turnkey_usd(lot_linked)
@@ -417,7 +425,7 @@ async def _execute_search(message: Message, state: FSMContext, edit_header: bool
             format_rich_lot_card(lot_linked, turnkey_usd=turnkey)
             + f"\n📊 <b>Середня ціна таких авто на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
         )
-        kb = lot_buttons_kb(lot_linked, bidfax_url=bidfax_url)
+        kb = lot_buttons_kb(lot_linked, bidfax_url=bidfax_url, user_id=uid)
         await _send_lot_message(message, lot_linked, caption, kb)
 
     footer_kb = lead_manager_kb(summary)
@@ -467,7 +475,7 @@ async def calc_specific_lot(callback: CallbackQuery) -> None:
 async def toggle_fav_cb(callback: CallbackQuery) -> None:
     lot_num = callback.data.split(":", 1)[1]
     user = callback.from_user
-    added = await asyncio.to_thread(toggle_favorite, user.id, lot_num)
+    added = await asyncio.to_thread(toggle_favorite, user, lot_num)
     if not added:
         await callback.answer("Видалено з «Обраного».", show_alert=False)
         return
