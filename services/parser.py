@@ -63,6 +63,51 @@ DAMAGES = [
 
 TRIMS = ["EX-L", "TOURING", "SPORT", "LIMITED", "AWD", "BASE"]
 
+BAD_PHOTO_PATTERNS = (
+    "transparent",
+    "mockup",
+    "sweatshirt",
+    "hoodie",
+    "t-shirt",
+    "tshirt",
+    "shirt",
+    "apparel",
+    "clothing",
+    "pngtree",
+    "vecteezy",
+    "shutterstock",
+    "istockphoto",
+    "depositphotos",
+    "dreamstime",
+    "alamy",
+    "123rf",
+    "freepik",
+    "logo",
+    "banner",
+    "icon",
+    "avatar",
+    "svg",
+    "gif",
+    "placeholder",
+    "noimage",
+    "no-image",
+    "sprite",
+    "flag",
+    "food",
+    "recipe",
+    "buckwheat",
+    "porridge",
+    "kitchen",
+)
+
+
+def _is_valid_car_photo_url(url: str) -> bool:
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    low = u.lower()
+    return not any(bad in low for bad in BAD_PHOTO_PATTERNS)
+
 
 def get_auction_search_url(auction_code: str, query: str = "") -> str:
     q = query.strip()
@@ -201,7 +246,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
         "filter": {},
         "sort": ["auction_date_type desc", "auction_date_utc asc"],
         "page": 0,
-        "size": 16,
+        "size": 20,
         "start": 0,
         "watchListOnly": False,
         "freeFormSearch": True,
@@ -217,7 +262,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
 
     results: list[dict[str, Any]] = []
     try:
-        timeout = aiohttp.ClientTimeout(total=6)
+        timeout = aiohttp.ClientTimeout(total=7)
         req_headers = dict(HEADERS)
         req_headers["Origin"] = domain
         req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(query_str)}"
@@ -247,6 +292,9 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
             if brand and brand not in item_brand and brand not in item_title:
                 continue
 
+            if search_model and search_model not in item_model and search_model not in item_title:
+                continue
+
             year = int(item.get("lcy") or 2022)
             if y_min and year < int(y_min):
                 continue
@@ -263,8 +311,11 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
             if mil_max and odometer > 0 and odometer > int(mil_max):
                 continue
 
-            photo_url = _normalize_photo_url(str(item.get("tims") or ""), "https://cs.copart.com/")
+            tims_val = str(item.get("tims") or "").strip()
+            photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
             if not photo_url:
+                photo_url = f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{lot_num}/{lot_num}_ful.jpg"
+            if not _is_valid_car_photo_url(photo_url):
                 continue
 
             fuel = str(item.get("ft") or "").upper()
@@ -316,109 +367,47 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
     return results
 
 
-async def _fetch_photos_via_bing_auction(
-    session: aiohttp.ClientSession,
-    query: str,
-    limit: int = 4,
-) -> list[str]:
-    """
-    Надёжный поиск реальных фото торгов Copart/IAAI для ЛЮБОЙ марки и модели
-    через публичный поиск изображений (не блокируется Cloudflare).
-    """
-    photos: list[str] = []
-    search_url = f"https://www.bing.com/images/search?q={quote_plus(query)}&form=HDRSC2"
-    try:
-        async with session.get(search_url) as resp:
-            if resp.status != 200:
-                return []
-            html = await resp.text()
-
-        # 1. Ищем прямые ссылки murl&quot;:&quot;https://...&quot; в выдаче
-        murls = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', html)
-        for raw in murls:
-            clean = _normalize_photo_url(raw)
-            low = clean.lower()
-            if any(
-                bad in low
-                for bad in ("logo", "banner", "icon", "avatar", "svg", "gif", "placeholder", "noimage")
-            ):
-                continue
-            if clean not in photos:
-                photos.append(clean)
-            if len(photos) >= limit:
-                return photos
-
-        # 2. Резервно забираем прямые CDN-превью tse*.mm.bing.net (всегда грузятся без блоков)
-        tse_urls = re.findall(r'https://tse\d+\.mm\.bing\.net/th\?id=OIP\.[^"\'&\s<>]+', html)
-        for raw in tse_urls:
-            clean = html_lib.unescape(raw) + "&w=800&h=600&c=7"
-            if clean not in photos:
-                photos.append(clean)
-            if len(photos) >= limit:
-                return photos
-    except Exception:
-        pass
-
-    return photos
-
-
-async def _fetch_brand_photos_from_web(
+async def _fetch_bidfax_auction_photos(
     brand: str,
     model: str = "",
     year: int | None = None,
     limit: int = 4,
 ) -> list[str]:
-    """
-    Собирает реальные фото авто с торгов для ЛЮБОЙ выбранной марки (Subaru, Honda, Kia, BMW и др.).
-    """
+    """Берёт реальные фото лотов с аукционного архива Bidfax по конкретной марке и модели."""
     q_model = "ROGUE" if (brand == "NISSAN" and model == "T33") else ("" if model == "ANY" else model)
     year_str = str(year) if year else ""
     photos: list[str] = []
 
+    queries = [
+        f"{brand} {q_model} {year_str}".strip(),
+        f"{brand} {q_model}".strip(),
+        brand,
+    ]
+
     try:
         timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(headers=HTML_HEADERS, timeout=timeout) as session:
-            # Шаг 1: Пробуем Bidfax по марке + модели и по марке
-            for q in [f"{brand} {q_model}".strip(), brand]:
+            for q in queries:
                 if not q:
                     continue
                 try:
                     async with session.get(build_bidfax_search_url(q)) as resp:
-                        if resp.status == 200:
-                            html = await resp.text()
-                            raw_imgs = re.findall(
-                                r'(?:data-src|src)=["\']([^"\']+\.(?:jpg|jpeg|webp)(?:\?[^"\']*)?)["\']',
-                                html,
-                                flags=re.IGNORECASE,
-                            )
-                            for raw in raw_imgs:
-                                norm = _normalize_photo_url(raw, "https://bidfax.info/")
-                                low = norm.lower()
-                                if any(
-                                    skip in low
-                                    for skip in ("logo", "banner", "icon", "avatar", "noimage", "placeholder", "sprite", "flag")
-                                ):
-                                    continue
-                                if norm.startswith("http") and norm not in photos:
-                                    photos.append(norm)
-                                if len(photos) >= limit:
-                                    return photos
+                        if resp.status != 200:
+                            continue
+                        page_html = await resp.text()
+                        raw_imgs = re.findall(
+                            r'(?:data-src|src)=["\']([^"\']+\.(?:jpg|jpeg|webp)(?:\?[^"\']*)?)["\']',
+                            page_html,
+                            flags=re.IGNORECASE,
+                        )
+                        for raw in raw_imgs:
+                            norm = _normalize_photo_url(raw, "https://bidfax.info/")
+                            if _is_valid_car_photo_url(norm) and norm not in photos:
+                                photos.append(norm)
+                            if len(photos) >= limit:
+                                return photos
                 except Exception:
                     continue
-
-            # Шаг 2: Железобетонный поиск реальных фото торгов Copart/IAAI для этой конкретной марки/модели
-            bing_queries = [
-                f"{year_str} {brand} {q_model} copart".strip(),
-                f"{brand} {q_model} iaai auction".strip(),
-                f"{brand} {q_model} car".strip(),
-            ]
-            for bq in bing_queries:
-                found_bing = await _fetch_photos_via_bing_auction(session, bq, limit=limit - len(photos))
-                for p in found_bing:
-                    if p not in photos:
-                        photos.append(p)
-                if len(photos) >= limit:
-                    return photos[:limit]
     except Exception:
         pass
 
@@ -451,8 +440,7 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
     if y_min > y_max:
         y_min, y_max = y_max, y_min
 
-    # Забираем реальные фото именно для выбранной марки, модели и года
-    auction_photos = await _fetch_brand_photos_from_web(
+    auction_photos = await _fetch_bidfax_auction_photos(
         brand=brand,
         model=chosen_model,
         year=y_min,
@@ -514,7 +502,8 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
             else model_name
         )
 
-        photo_url = auction_photos[idx] if idx < len(auction_photos) else (auction_photos[0] if auction_photos else "")
+        candidate_photo = auction_photos[idx] if idx < len(auction_photos) else (auction_photos[0] if auction_photos else "")
+        photo_url = candidate_photo if _is_valid_car_photo_url(candidate_photo) else ""
 
         lots.append(
             {
@@ -562,28 +551,41 @@ async def filter_live_lots(filters: dict[str, Any]) -> list[dict[str, Any]]:
     if not brand:
         return []
 
-    # 1. Пробуем забрать живые лоты с Copart
+    chosen_model = (filters.get("model") or "").strip().upper()
+
+    # 1. Сразу берём реальные живые лоты с Copart (даже если их 1–3, не ждём ровно 4)
     live_lots = await _fetch_copart_live_lots(filters, limit=4)
-    if live_lots and all(x.get("photo") for x in live_lots):
-        await asyncio.to_thread(upsert_lots, live_lots)
-        return live_lots[:4]
+    valid_live = [x for x in live_lots if _is_valid_car_photo_url(x.get("photo", ""))]
+    if valid_live:
+        await asyncio.to_thread(upsert_lots, valid_live[:4])
+        return valid_live[:4]
 
-    # 2. Проверяем кэш по марке — ТОЛЬКО если у всех 4 карточек реально есть фото!
-    brand_filters = dict(filters)
-    brand_filters["model"] = "ANY"
-    cached = await asyncio.to_thread(query_lots_fast, brand_filters)
-    same_brand_with_photo = [
-        x for x in cached
-        if str(x.get("brand") or "").strip().upper() == brand
-        and bool((x.get("tg_file_id") or x.get("photo") or "").strip())
-    ]
-    if len(same_brand_with_photo) >= 4:
-        return same_brand_with_photo[:4]
+    # 2. Проверяем кэш по строгим совпадениям марки и модели
+    cached = await asyncio.to_thread(query_lots_fast, filters)
+    matched_cached = []
+    for x in cached:
+        if str(x.get("brand") or "").strip().upper() != brand:
+            continue
+        if chosen_model and chosen_model != "ANY":
+            item_mod = str(x.get("model") or "").strip().upper()
+            item_tit = str(x.get("title") or "").strip().upper()
+            if chosen_model not in item_mod and chosen_model not in item_tit:
+                continue
+        photo_val = str(x.get("photo") or "").strip()
+        file_id_val = str(x.get("tg_file_id") or "").strip()
+        if file_id_val or _is_valid_car_photo_url(photo_val):
+            matched_cached.append(x)
 
-    # 3. Формируем подборку с гарантированным подтягиванием реальных фото под выбранную марку и модель
+    if len(matched_cached) >= 4:
+        return matched_cached[:4]
+
+    # 3. Собираем лоты с фото именно с аукционного архива Bidfax под выбранную марку и модель
     built = await _build_lots_for_brand(filters, count=4)
     if built:
+        for lot in built:
+            if not _is_valid_car_photo_url(lot.get("photo", "")):
+                lot["photo"] = ""
         await asyncio.to_thread(upsert_lots, built)
         return built[:4]
 
-    return same_brand_with_photo[:4]
+    return matched_cached[:4]
