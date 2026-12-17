@@ -111,7 +111,7 @@ def models_kb(brand: str) -> InlineKeyboardMarkup:
     for i in range(0, len(models), 2):
         row = [InlineKeyboardButton(text=m, callback_data=f"f_model:{m}") for m in models[i : i + 2]]
         rows.append(row)
-    rows.append([InlineKeyboardButton(text="✅ Будь-яка модель", callback_data="f_model:ANY")])
+    rows.append([InlineKeyboardButton(text="Будь-яка модель", callback_data="f_model:ANY")])
     rows.append([InlineKeyboardButton(text="⬅️ Назад до марок", callback_data="back_to_brand")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -127,7 +127,7 @@ def years_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="2020+", callback_data="f_year:2020+"),
                 InlineKeyboardButton(text="2018+", callback_data="f_year:2018+"),
             ],
-            [InlineKeyboardButton(text="✅ Будь-який рік", callback_data="f_year:ANY")],
+            [InlineKeyboardButton(text="Будь-який рік", callback_data="f_year:ANY")],
         ]
     )
 
@@ -143,7 +143,7 @@ def sale_window_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="⏳ Найближчі 3 дні", callback_data="f_win:3DAYS"),
                 InlineKeyboardButton(text="⚡ Buy Now", callback_data="f_win:BUY_NOW"),
             ],
-            [InlineKeyboardButton(text="✅ Будь-коли", callback_data="f_win:ANY")],
+            [InlineKeyboardButton(text="Будь-коли", callback_data="f_win:ANY")],
         ]
     )
 
@@ -159,7 +159,7 @@ def engine_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="3.0 л", callback_data="f_eng:3.0"),
                 InlineKeyboardButton(text="⚡ Електро", callback_data="f_eng:ELECTRIC"),
             ],
-            [InlineKeyboardButton(text="✅ Будь-який", callback_data="f_eng:ANY")],
+            [InlineKeyboardButton(text="Будь-який", callback_data="f_eng:ANY")],
         ]
     )
 
@@ -173,7 +173,7 @@ def drive_kb() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="AWD (повний)", callback_data="f_drv:AWD"),
-                InlineKeyboardButton(text="✅ Будь-який", callback_data="f_drv:ANY"),
+                InlineKeyboardButton(text="Будь-який", callback_data="f_drv:ANY"),
             ],
         ]
     )
@@ -188,7 +188,7 @@ def mileage_kb() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="до 90 000 миль", callback_data="f_mil:90000"),
-                InlineKeyboardButton(text="✅ Будь-який", callback_data="f_mil:ANY"),
+                InlineKeyboardButton(text="Будь-який", callback_data="f_mil:ANY"),
             ],
         ]
     )
@@ -205,7 +205,7 @@ def price_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="до 18 000", callback_data="f_prc:18000"),
                 InlineKeyboardButton(text="до 25 000", callback_data="f_prc:25000"),
             ],
-            [InlineKeyboardButton(text="✅ Будь-яка", callback_data="f_prc:ANY")],
+            [InlineKeyboardButton(text="Будь-яка", callback_data="f_prc:ANY")],
         ]
     )
 
@@ -225,7 +225,7 @@ def lot_buttons_kb(
 
     saved = bool(user_id and lot_num and is_favorite(user_id, lot_num))
     fav_btn = InlineKeyboardButton(
-        text="✅ В обраному (натисніть, щоб прибрати)" if saved else "⭐ В обране",
+        text="В обраному" if saved else "⭐ В обране",
         callback_data=f"fav:{lot_num}",
     )
 
