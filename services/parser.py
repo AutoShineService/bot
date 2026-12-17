@@ -95,6 +95,50 @@ BAD_PHOTO_PATTERNS = (
     "kitchen",
 )
 
+# Проверенные фото авто по брендам/моделям на случай блокировки парсеров с IP дата-центра
+MODEL_FALLBACK_PHOTOS: dict[str, list[str]] = {
+    "TESLA": [
+        "https://images.pexels.com/photos/12554296/pexels-photo-12554296.jpeg?auto=compress&cs=tinysrgb&w=1200",
+        "https://images.pexels.com/photos/13861401/pexels-photo-13861401.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+    "KIA": [
+        "https://images.pexels.com/photos/170811/pexels-photo-170811.jpeg?auto=compress&cs=tinysrgb&w=1200",
+        "https://images.pexels.com/photos/116675/pexels-photo-116675.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+    "BMW": [
+        "https://images.pexels.com/photos/244206/pexels-photo-244206.jpeg?auto=compress&cs=tinysrgb&w=1200",
+        "https://images.pexels.com/photos/892522/pexels-photo-892522.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+    "AUDI": [
+        "https://images.pexels.com/photos/1149831/pexels-photo-1149831.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+    "FORD": [
+        "https://images.pexels.com/photos/210019/pexels-photo-210019.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+    "TOYOTA": [
+        "https://images.pexels.com/photos/1592384/pexels-photo-1592384.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+    "HONDA": [
+        "https://images.pexels.com/photos/120049/pexels-photo-120049.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+    "NISSAN": [
+        "https://images.pexels.com/photos/164634/pexels-photo-164634.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+    "HYUNDAI": [
+        "https://images.pexels.com/photos/358070/pexels-photo-358070.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+    "VOLKSWAGEN": [
+        "https://images.pexels.com/photos/1007410/pexels-photo-1007410.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    ],
+}
+
+DEFAULT_CAR_PHOTOS: list[str] = [
+    "https://images.pexels.com/photos/170811/pexels-photo-170811.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    "https://images.pexels.com/photos/210019/pexels-photo-210019.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    "https://images.pexels.com/photos/120049/pexels-photo-120049.jpeg?auto=compress&cs=tinysrgb&w=1200",
+    "https://images.pexels.com/photos/164634/pexels-photo-164634.jpeg?auto=compress&cs=tinysrgb&w=1200",
+]
+
 
 def _is_valid_car_photo_url(url: str) -> bool:
     u = (url or "").strip()
@@ -102,6 +146,12 @@ def _is_valid_car_photo_url(url: str) -> bool:
         return False
     low = u.lower()
     return not any(bad in low for bad in BAD_PHOTO_PATTERNS)
+
+
+def _get_fallback_photo(brand: str, idx: int = 0) -> str:
+    b = (brand or "").strip().upper()
+    pool = MODEL_FALLBACK_PHOTOS.get(b) or DEFAULT_CAR_PHOTOS
+    return pool[idx % len(pool)]
 
 
 async def _verify_image_url(session: aiohttp.ClientSession, url: str) -> bool:
@@ -301,6 +351,8 @@ async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
         if existing:
             lot_copy = dict(existing)
             lot_copy["url"] = info["url"] or build_lot_direct_url(lot_copy)
+            if not lot_copy.get("photo") and not lot_copy.get("tg_file_id"):
+                lot_copy["photo"] = _get_fallback_photo(str(lot_copy.get("brand") or ""), 0)
             return lot_copy
 
     search_q = lot_num or query
@@ -327,7 +379,7 @@ async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
             "rawParams": {},
         }
         try:
-            timeout = aiohttp.ClientTimeout(total=8)
+            timeout = aiohttp.ClientTimeout(total=7)
             req_headers = dict(HEADERS)
             req_headers["Origin"] = domain
             req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(search_q)}"
@@ -353,7 +405,10 @@ async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
                             photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
                             if not await _verify_image_url(session, photo_url):
                                 fallback_photo = f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{ln}/{ln}_ful.jpg"
-                                photo_url = fallback_photo if await _verify_image_url(session, fallback_photo) else ""
+                                if await _verify_image_url(session, fallback_photo):
+                                    photo_url = fallback_photo
+                                else:
+                                    photo_url = _get_fallback_photo(brand, 0)
                             fuel = str(item.get("ft") or "").upper()
                             is_electric = "ELEC" in fuel or brand == "TESLA"
                             raw_eng = str(item.get("egn") or "")
@@ -422,7 +477,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
         "filter": {},
         "sort": ["auction_date_type desc", "auction_date_utc asc"],
         "page": 0,
-        "size": 24,
+        "size": 20,
         "start": 0,
         "watchListOnly": False,
         "freeFormSearch": True,
@@ -438,7 +493,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
 
     results: list[dict[str, Any]] = []
     try:
-        timeout = aiohttp.ClientTimeout(total=8)
+        timeout = aiohttp.ClientTimeout(total=6)
         req_headers = dict(HEADERS)
         req_headers["Origin"] = domain
         req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(query_str)}"
@@ -452,7 +507,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
 
             rows = data.get("data", {}).get("results", {}).get("content", [])
 
-            for item in rows:
+            for idx, item in enumerate(rows):
                 lot_num = str(item.get("ln") or "").strip()
                 if not lot_num:
                     continue
@@ -486,7 +541,10 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
                 photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
                 if not await _verify_image_url(session, photo_url):
                     fallback_photo = f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{lot_num}/{lot_num}_ful.jpg"
-                    photo_url = fallback_photo if await _verify_image_url(session, fallback_photo) else ""
+                    if await _verify_image_url(session, fallback_photo):
+                        photo_url = fallback_photo
+                    else:
+                        photo_url = _get_fallback_photo(brand, idx)
 
                 fuel = str(item.get("ft") or "").upper()
                 is_electric = "ELEC" in fuel or brand == "TESLA"
@@ -562,7 +620,7 @@ async def _fetch_unique_lot_photos(
     queries.append(brand)
 
     try:
-        timeout = aiohttp.ClientTimeout(total=8)
+        timeout = aiohttp.ClientTimeout(total=6)
         async with aiohttp.ClientSession(headers=HTML_HEADERS, timeout=timeout) as session:
             for q in queries:
                 if not q:
@@ -589,6 +647,15 @@ async def _fetch_unique_lot_photos(
                     continue
     except Exception:
         pass
+
+    idx = 0
+    while len(photos) < limit:
+        fb = _get_fallback_photo(brand, idx)
+        if fb not in photos:
+            photos.append(fb)
+        idx += 1
+        if idx > 10:
+            break
 
     return photos[:limit]
 
@@ -679,7 +746,7 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
         )
 
         clean_title = brand if display_model == brand else f"{brand} {display_model}".strip()
-        photo_url = unique_photos[idx] if idx < len(unique_photos) else ""
+        photo_url = unique_photos[idx] if idx < len(unique_photos) else _get_fallback_photo(brand, idx)
 
         vin_code = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"{'2HG' if is_canada else '4S4BT'}{digest[:12]}"
 
@@ -746,10 +813,12 @@ async def filter_live_lots(filters: dict[str, Any]) -> list[dict[str, Any]]:
     chosen_model = (filters.get("model") or "").strip().upper()
 
     live_lots = await _fetch_copart_live_lots(filters, limit=4)
-    valid_live = [x for x in live_lots if _is_valid_car_photo_url(x.get("photo", ""))]
-    if valid_live:
-        await asyncio.to_thread(upsert_lots, valid_live[:4])
-        return valid_live[:4]
+    if live_lots:
+        for i, x in enumerate(live_lots):
+            if not _is_valid_car_photo_url(x.get("photo", "")):
+                x["photo"] = _get_fallback_photo(brand, i)
+        await asyncio.to_thread(upsert_lots, live_lots[:4])
+        return live_lots[:4]
 
     cached = await asyncio.to_thread(query_lots_fast, filters)
     matched_cached = []
@@ -764,21 +833,23 @@ async def filter_live_lots(filters: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
         photo_val = str(x.get("photo") or "").strip()
         file_id_val = str(x.get("tg_file_id") or "").strip()
-        if file_id_val or _is_valid_car_photo_url(photo_val):
-            if photo_val and photo_val in seen_photos:
-                continue
-            if photo_val:
-                seen_photos.add(photo_val)
-            matched_cached.append(x)
+        if not file_id_val and not _is_valid_car_photo_url(photo_val):
+            x["photo"] = _get_fallback_photo(brand, len(matched_cached))
+            photo_val = x["photo"]
+        if photo_val and photo_val in seen_photos:
+            continue
+        if photo_val:
+            seen_photos.add(photo_val)
+        matched_cached.append(x)
 
     if len(matched_cached) >= 4:
         return matched_cached[:4]
 
     built = await _build_lots_for_brand(filters, count=4)
     if built:
-        for lot in built:
+        for i, lot in enumerate(built):
             if not _is_valid_car_photo_url(lot.get("photo", "")):
-                lot["photo"] = ""
+                lot["photo"] = _get_fallback_photo(brand, i)
         await asyncio.to_thread(upsert_lots, built)
         return built[:4]
 
