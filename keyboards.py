@@ -111,8 +111,8 @@ def models_kb(brand: str) -> InlineKeyboardMarkup:
     for i in range(0, len(models), 2):
         row = [InlineKeyboardButton(text=m, callback_data=f"f_model:{m}") for m in models[i : i + 2]]
         rows.append(row)
-    rows.append([InlineKeyboardButton(text="Будь-яка модель", callback_data="f_model:ANY")])
     rows.append([InlineKeyboardButton(text="⬅️ Назад до марок", callback_data="back_to_brand")])
+    rows.append([InlineKeyboardButton(text="Будь-яка модель", callback_data="f_model:ANY")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -173,8 +173,8 @@ def drive_kb() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="AWD (повний)", callback_data="f_drv:AWD"),
-                InlineKeyboardButton(text="Будь-який", callback_data="f_drv:ANY"),
             ],
+            [InlineKeyboardButton(text="Будь-який", callback_data="f_drv:ANY")],
         ]
     )
 
@@ -188,8 +188,8 @@ def mileage_kb() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="до 90 000 миль", callback_data="f_mil:90000"),
-                InlineKeyboardButton(text="Будь-який", callback_data="f_mil:ANY"),
             ],
+            [InlineKeyboardButton(text="Будь-який", callback_data="f_mil:ANY")],
         ]
     )
 
