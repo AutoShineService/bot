@@ -2,24 +2,26 @@ import asyncio
 import html
 import re
 from urllib.parse import quote
-from aiogram import Router, F
-from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import StatesGroup, State
 
-from config import MANAGER_USERNAME, ADMIN_ID, NOTIFY_USERNAMES, NOTIFY_IDS
+from aiogram import F, Router
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from config import ADMIN_ID, MANAGER_USERNAME, NOTIFY_IDS, NOTIFY_USERNAMES
+from database import (
+    get_all_user_ids,
+    get_bot_stats,
+    get_favorites_overview,
+    get_recent_users,
+    log_user_search,
+    track_user,
+)
 from keyboards import MENU_BUTTON_TEXTS, lead_manager_kb
-from texts import MANAGER_TEXT, format_calc_breakdown
 from services.calculator import calculate_ukraine_turnkey
 from services.parser import get_auction_search_url
-from database import (
-    get_bot_stats,
-    get_recent_users,
-    get_all_user_ids,
-    get_favorites_overview,
-    log_user_search,
-)
+from texts import MANAGER_TEXT, format_calc_breakdown
 
 router = Router()
 
@@ -27,10 +29,14 @@ MOTO_VIN_PREFIXES = (
     "JH2",
     "1HF",
     "JYA",
-    "JY3", "JY4",
-    "JKA", "JKB", "JK",
+    "JY3",
+    "JY4",
+    "JKA",
+    "JKB",
+    "JK",
     "JS1",
-    "1HD", "5HD",
+    "1HD",
+    "5HD",
     "WB1",
     "ZDM",
     "VBK",
@@ -132,9 +138,9 @@ async def cb_admin_users(callback: CallbackQuery) -> None:
     lines = ["👥 <b>Последние 25 посетителей бота:</b>\n"]
     for i, u in enumerate(users, 1):
         uid = u["user_id"]
-        uname = (u.get("username") or "").strip()
+        uname = (u.get("username") or "").lstrip("@").strip()
         fname = html.escape((u.get("full_name") or "Без имени").strip())
-        last_act = (u.get("last_active") or u.get("created_at") or "")[:16]
+        last_act = (u.get("last_active") or u.get("last_seen") or u.get("created_at") or "")[:16]
         last_q = html.escape((u.get("last_query") or "ещё не искал").strip())
         cnt = int(u.get("searches_count") or 0)
 
@@ -211,7 +217,7 @@ async def cb_admin_favs(callback: CallbackQuery) -> None:
         else:
             for u in users_list:
                 uid = u.get("user_id")
-                uname = (u.get("username") or "").strip()
+                uname = (u.get("username") or "").lstrip("@").strip()
                 fname = html.escape((u.get("full_name") or "Клиент").strip())
                 when = html.escape(str(u.get("created_at") or "")[:16])
                 u_link = f'<a href="tg://user?id={uid}">{fname}</a>' if uid else fname
@@ -292,15 +298,19 @@ async def process_admin_broadcast(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(F.text.in_(["👨‍💼 Залишити заявку", "👨‍💼 Зв'язатися з менеджером"]))
+@router.message(
+    F.text.in_(["👨‍💼 Залишити заявку", "👨‍💼 Зв'язатися з менеджером", "👨‍💼 Менеджер"])
+)
 async def contact_manager(message: Message, state: FSMContext) -> None:
     await state.clear()
+    await asyncio.to_thread(track_user, message.from_user)
     await message.answer(MANAGER_TEXT, reply_markup=lead_manager_kb())
 
 
-@router.message(F.text == "🧮 Калькулятор розмитнення")
+@router.message(F.text.in_(["🧮 Калькулятор розмитнення", "🧮 Калькулятор"]))
 async def start_calc(message: Message, state: FSMContext) -> None:
     await state.clear()
+    await asyncio.to_thread(track_user, message.from_user)
     await state.set_state(CalcStates.region)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -396,9 +406,10 @@ async def calc_finish(message: Message, state: FSMContext) -> None:
     )
     title = f"{year} р. · {eng_label}"
 
+    uid = message.from_user.id if message.from_user else None
     await asyncio.to_thread(
         log_user_search,
-        message.from_user.id,
+        uid,
         f"Калькулятор ({reg}): {title}, ставка {price} {cur}",
     )
 
@@ -410,6 +421,7 @@ async def calc_finish(message: Message, state: FSMContext) -> None:
 @router.message(F.text == "🔍 Перевірка VIN / Лоту")
 async def start_vin_check(message: Message, state: FSMContext) -> None:
     await state.clear()
+    await asyncio.to_thread(track_user, message.from_user)
     await state.set_state(VinCheckState.waiting_vin)
     await message.answer(
         "🔍 <b>Перевірка авто або мото по VIN / номеру лота</b>\n\n"
@@ -430,7 +442,8 @@ async def process_vin_check(message: Message, state: FSMContext) -> None:
     is_moto = _is_motorcycle_vin(code)
     label = "VIN мотоцикла" if is_moto else ("VIN авто" if len(code) == 17 else "Лот")
 
-    await asyncio.to_thread(log_user_search, message.from_user.id, f"{label}: {code}")
+    uid = message.from_user.id if message.from_user else None
+    await asyncio.to_thread(log_user_search, uid, f"{label}: {code}")
 
     bidfax_url = f"https://bidfax.info/?s={quote(code)}"
     mgr_text = (
@@ -438,7 +451,11 @@ async def process_vin_check(message: Message, state: FSMContext) -> None:
         if is_moto
         else f"Вітаю! Перевірте, будь ласка, авто за кодом {code} (Carfax / історія торгів)."
     )
-    mgr_url = f"https://t.me/{MANAGER_USERNAME}?text={quote(mgr_text)}"
+    mgr_url = (
+        f"https://t.me/{MANAGER_USERNAME}?text={quote(mgr_text)}"
+        if MANAGER_USERNAME
+        else "https://t.me/"
+    )
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
