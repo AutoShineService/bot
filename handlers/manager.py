@@ -18,9 +18,34 @@ from database import (
     get_recent_users,
     get_all_user_ids,
     get_favorites_overview,
+    log_user_search,
 )
 
 router = Router()
+
+MOTO_VIN_PREFIXES = (
+    "JH2",
+    "1HF",
+    "JYA",
+    "JY3", "JY4",
+    "JKA", "JKB", "JK",
+    "JS1",
+    "1HD", "5HD",
+    "WB1",
+    "ZDM",
+    "VBK",
+    "SMT",
+    "56K",
+    "ZD4",
+    "5VP",
+    "MD2",
+)
+
+
+def _is_motorcycle_vin(code: str) -> bool:
+    if len(code) != 17:
+        return False
+    return code.startswith(MOTO_VIN_PREFIXES)
 
 
 class CalcStates(StatesGroup):
@@ -371,6 +396,12 @@ async def calc_finish(message: Message, state: FSMContext) -> None:
     )
     title = f"{year} р. · {eng_label}"
 
+    await asyncio.to_thread(
+        log_user_search,
+        message.from_user.id,
+        f"Калькулятор ({reg}): {title}, ставка {price} {cur}",
+    )
+
     text = format_calc_breakdown(title, calc)
     kb = lead_manager_kb(f"Розрахунок ({reg}): {title}, ставка {price} {cur} (~{calc['total']}$ під ключ)")
     await message.answer(text, reply_markup=kb)
@@ -381,7 +412,7 @@ async def start_vin_check(message: Message, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(VinCheckState.waiting_vin)
     await message.answer(
-        "🔍 <b>Перевірка авто по VIN або номеру лота</b>\n\n"
+        "🔍 <b>Перевірка авто або мото по VIN / номеру лота</b>\n\n"
         "Надішліть <b>17-значний VIN-код</b> (наприклад: <code>5YJ3E1EB4NF214890</code>) "
         "або <b>номер лота</b> Copart / IAAI (США чи Канада):"
     )
@@ -395,8 +426,18 @@ async def process_vin_check(message: Message, state: FSMContext) -> None:
         return
 
     await state.clear()
+
+    is_moto = _is_motorcycle_vin(code)
+    label = "VIN мотоцикла" if is_moto else ("VIN авто" if len(code) == 17 else "Лот")
+
+    await asyncio.to_thread(log_user_search, message.from_user.id, f"{label}: {code}")
+
     bidfax_url = f"https://bidfax.info/?s={quote(code)}"
-    mgr_text = f"Вітаю! Перевірте, будь ласка, авто за кодом {code} (Carfax / історія торгів)."
+    mgr_text = (
+        f"Вітаю! Перевірте, будь ласка, мотоцикл за VIN {code} (історія торгів)."
+        if is_moto
+        else f"Вітаю! Перевірте, будь ласка, авто за кодом {code} (Carfax / історія торгів)."
+    )
     mgr_url = f"https://t.me/{MANAGER_USERNAME}?text={quote(mgr_text)}"
 
     kb = InlineKeyboardMarkup(
@@ -410,12 +451,21 @@ async def process_vin_check(message: Message, state: FSMContext) -> None:
                 InlineKeyboardButton(text="🇨🇦 IAAI Канада ↗", url=get_auction_search_url("IAAI_CA", code)),
             ],
             [InlineKeyboardButton(text="📊 Історія торгів (Bidfax) ↗", url=bidfax_url)],
-            [InlineKeyboardButton(text="📋 Замовити повний Carfax у менеджера", url=mgr_url)],
+            [InlineKeyboardButton(text="📋 Замовити перевірку у менеджера", url=mgr_url)],
         ]
     )
-    await message.answer(
-        f"✅ <b>Перевірка коду:</b> <code>{code}</code>\n\n"
-        "Оберіть майданчик для пошуку лота (США або Канада) або замовте повний звіт "
-        "<b>Carfax / AutoCheck</b> у менеджера 👇",
-        reply_markup=kb,
-    )
+
+    if is_moto:
+        text = (
+            f"🏍 <b>Виявлено VIN мотоцикла:</b> <code>{code}</code>\n\n"
+            "Це не легкове авто, тому підбір авто тут не підходить.\n"
+            "Відкрийте прямий пошук за цим VIN на аукціонах нижче або напишіть менеджеру для перевірки історії 👇"
+        )
+    else:
+        text = (
+            f"✅ <b>Перевірка коду:</b> <code>{code}</code>\n\n"
+            "Оберіть майданчик для пошуку лота (США або Канада) або замовте повний звіт "
+            "<b>Carfax / AutoCheck</b> у менеджера 👇"
+        )
+
+    await message.answer(text, reply_markup=kb)
