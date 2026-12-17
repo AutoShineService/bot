@@ -12,10 +12,18 @@ def _get_conn() -> sqlite3.Connection:
     return conn
 
 
+def _connect() -> sqlite3.Connection:
+    return _get_conn()
+
+
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_type: str) -> None:
     cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+
+
+def _now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def init_db() -> None:
@@ -28,6 +36,10 @@ def init_db() -> None:
                 full_name TEXT,
                 first_seen TEXT,
                 last_seen TEXT,
+                created_at TEXT,
+                last_active TEXT,
+                last_query TEXT,
+                searches_count INTEGER DEFAULT 0,
                 visits_count INTEGER DEFAULT 1
             )
             """
@@ -101,7 +113,14 @@ def init_db() -> None:
             """
         )
 
+        _ensure_column(conn, "users", "created_at", "TEXT")
+        _ensure_column(conn, "users", "last_active", "TEXT")
+        _ensure_column(conn, "users", "last_query", "TEXT")
+        _ensure_column(conn, "users", "searches_count", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "users", "visits_count", "INTEGER DEFAULT 1")
+
         _ensure_column(conn, "lots", "tg_file_id", "TEXT")
+
         _ensure_column(conn, "favorites", "username", "TEXT")
         _ensure_column(conn, "favorites", "full_name", "TEXT")
         _ensure_column(conn, "favorites", "title", "TEXT")
@@ -114,15 +133,11 @@ def init_db() -> None:
         conn.commit()
 
 
-def _now_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
 def track_user(user: Any) -> None:
     if not user or getattr(user, "id", None) is None:
         return
     uid = int(user.id)
-    username = f"@{user.username}" if getattr(user, "username", None) else ""
+    username = (getattr(user, "username", None) or "").lstrip("@").strip()
     full_name = (
         getattr(user, "full_name", None)
         or " ".join(filter(None, [getattr(user, "first_name", ""), getattr(user, "last_name", "")]))
@@ -131,24 +146,79 @@ def track_user(user: Any) -> None:
     now = _now_str()
 
     with _get_conn() as conn:
-        row = conn.execute("SELECT visits_count FROM users WHERE user_id = ?", (uid,)).fetchone()
+        row = conn.execute(
+            "SELECT visits_count, created_at, first_seen FROM users WHERE user_id = ?",
+            (uid,),
+        ).fetchone()
         if row:
+            created = row["created_at"] or row["first_seen"] or now
             conn.execute(
                 """
                 UPDATE users
-                SET username = ?, full_name = ?, last_seen = ?, visits_count = COALESCE(visits_count, 0) + 1
+                SET username = ?,
+                    full_name = ?,
+                    last_seen = ?,
+                    last_active = ?,
+                    created_at = COALESCE(created_at, ?),
+                    first_seen = COALESCE(first_seen, ?),
+                    visits_count = COALESCE(visits_count, 0) + 1
                 WHERE user_id = ?
                 """,
-                (username, full_name, now, uid),
+                (username, full_name, now, now, created, created, uid),
             )
         else:
             conn.execute(
                 """
-                INSERT INTO users (user_id, username, full_name, first_seen, last_seen, visits_count)
-                VALUES (?, ?, ?, ?, ?, 1)
+                INSERT INTO users (
+                    user_id, username, full_name, first_seen, last_seen,
+                    created_at, last_active, searches_count, visits_count
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1)
                 """,
-                (uid, username, full_name, now, now),
+                (uid, username, full_name, now, now, now, now),
             )
+        conn.commit()
+
+
+def log_user_search(user_id: int | None, query_text: str) -> None:
+    if not user_id:
+        return
+    uid = int(user_id)
+    q = str(query_text or "").strip()
+    now = _now_str()
+    with _get_conn() as conn:
+        row = conn.execute("SELECT user_id FROM users WHERE user_id = ?", (uid,)).fetchone()
+        if row:
+            conn.execute(
+                """
+                UPDATE users
+                SET last_seen = ?,
+                    last_active = ?,
+                    last_query = ?,
+                    searches_count = COALESCE(searches_count, 0) + 1
+                WHERE user_id = ?
+                """,
+                (now, now, q, uid),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    user_id, username, full_name, first_seen, last_seen,
+                    created_at, last_active, last_query, searches_count, visits_count
+                )
+                VALUES (?, '', ?, ?, ?, ?, ?, ?, 1, 1)
+                """,
+                (uid, f"User {uid}", now, now, now, now, q),
+            )
+        conn.execute(
+            """
+            INSERT INTO activity_log (user_id, username, full_name, event_type, lot_number, lot_title, details, created_at)
+            SELECT u.user_id, COALESCE(u.username, ''), COALESCE(u.full_name, ''), 'search', '', '', ?, ?
+            FROM users u WHERE u.user_id = ?
+            """,
+            (q, now, uid),
+        )
         conn.commit()
 
 
@@ -163,7 +233,7 @@ def log_activity(
         return
     track_user(user)
     uid = int(user.id)
-    username = f"@{user.username}" if getattr(user, "username", None) else ""
+    username = (getattr(user, "username", None) or "").lstrip("@").strip()
     full_name = (
         getattr(user, "full_name", None)
         or " ".join(filter(None, [getattr(user, "first_name", ""), getattr(user, "last_name", "")]))
@@ -337,7 +407,7 @@ def add_favorite(user: Any, lot: dict[str, Any]) -> bool:
         return False
     track_user(user)
     uid = int(user.id)
-    username = f"@{user.username}" if getattr(user, "username", None) else ""
+    username = (getattr(user, "username", None) or "").lstrip("@").strip()
     full_name = (
         getattr(user, "full_name", None)
         or " ".join(filter(None, [getattr(user, "first_name", ""), getattr(user, "last_name", "")]))
@@ -398,13 +468,139 @@ def remove_favorite(user: Any, lot_number: str) -> bool:
     return cur.rowcount > 0
 
 
+def toggle_favorite(user: Any, lot_number: str) -> bool:
+    uid = int(getattr(user, "id", user) or 0)
+    lot_num = str(lot_number or "").strip()
+    if not uid or not lot_num:
+        return False
+    if is_favorite(uid, lot_num):
+        remove_favorite(user, lot_num)
+        return False
+    lot = get_lot_by_number(lot_num) or {"lot_number": lot_num}
+    return add_favorite(user, lot)
+
+
 def get_user_favorites(user_id: int) -> list[dict[str, Any]]:
     with _get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM favorites WHERE user_id = ? ORDER BY id DESC",
+            """
+            SELECT f.*, l.year, l.brand, l.model, l.mileage, l.damage, l.location,
+                   l.vin, l.engine, l.engine_code, l.volume, l.drive, l.run_and_drive,
+                   l.auction_date, l.tg_file_id, l.raw_json
+            FROM favorites f
+            LEFT JOIN lots l ON f.lot_number = l.lot_number
+            WHERE f.user_id = ?
+            ORDER BY f.id DESC
+            """,
             (int(user_id),),
         ).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            if d.get("raw_json"):
+                try:
+                    parsed = json.loads(d["raw_json"])
+                    for k, v in d.items():
+                        if v not in (None, ""):
+                            parsed[k] = v
+                    result.append(parsed)
+                    continue
+                except Exception:
+                    pass
+            result.append(d)
+        return result
+
+
+def get_recipient_ids_by_usernames(usernames: set[str] | list[str], admin_id: int = 0) -> set[int]:
+    ids: set[int] = set()
+    if admin_id:
+        ids.add(int(admin_id))
+    clean_names = {str(u).lstrip("@").strip().lower() for u in usernames if str(u).strip()}
+    if not clean_names:
+        return ids
+    with _get_conn() as conn:
+        rows = conn.execute("SELECT user_id, username FROM users WHERE username IS NOT NULL AND username != ''").fetchall()
+        for r in rows:
+            uname = str(r["username"] or "").lstrip("@").strip().lower()
+            if uname in clean_names:
+                ids.add(int(r["user_id"]))
+    return ids
+
+
+def get_bot_stats() -> dict[str, int]:
+    today_prefix = datetime.now().strftime("%Y-%m-%d")
+    with _get_conn() as conn:
+        users_cnt = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        active_today = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM users WHERE COALESCE(last_active, last_seen, '') LIKE ?",
+                (f"{today_prefix}%",),
+            ).fetchone()[0]
+        )
+        favs_cnt = int(conn.execute("SELECT COUNT(*) FROM favorites").fetchone()[0])
+        return {
+            "users": users_cnt,
+            "active_today": active_today,
+            "favs": favs_cnt,
+        }
+
+
+def get_recent_users(limit: int = 25) -> list[dict[str, Any]]:
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM users ORDER BY COALESCE(last_active, last_seen, created_at, first_seen) DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_all_user_ids() -> list[int]:
+    with _get_conn() as conn:
+        rows = conn.execute("SELECT user_id FROM users").fetchall()
+        return [int(r["user_id"]) for r in rows if r["user_id"]]
+
+
+def get_favorites_overview(limit: int = 15) -> list[dict[str, Any]]:
+    with _get_conn() as conn:
+        fav_rows = conn.execute(
+            """
+            SELECT f.*, l.year AS l_year, l.title AS l_title, l.price AS l_price,
+                   l.currency AS l_currency, l.url AS l_url,
+                   u.username AS u_username, u.full_name AS u_full_name
+            FROM favorites f
+            LEFT JOIN lots l ON f.lot_number = l.lot_number
+            LEFT JOIN users u ON f.user_id = u.user_id
+            ORDER BY f.id DESC
+            """
+        ).fetchall()
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for r in fav_rows:
+        d = dict(r)
+        lot_num = str(d.get("lot_number") or "").strip()
+        if not lot_num:
+            continue
+        if lot_num not in grouped:
+            if len(grouped) >= limit:
+                continue
+            grouped[lot_num] = {
+                "lot_number": lot_num,
+                "year": d.get("l_year"),
+                "title": d.get("title") or d.get("l_title") or "",
+                "price": d.get("price") if d.get("price") not in (None, 0) else d.get("l_price"),
+                "currency": d.get("currency") or d.get("l_currency") or "USD",
+                "url": d.get("url") or d.get("l_url") or "",
+                "users": [],
+            }
+        grouped[lot_num]["users"].append(
+            {
+                "user_id": d.get("user_id"),
+                "username": d.get("username") or d.get("u_username") or "",
+                "full_name": d.get("full_name") or d.get("u_full_name") or "Клиент",
+                "created_at": d.get("created_at") or "",
+            }
+        )
+    return list(grouped.values())
 
 
 def get_all_favorites_with_users(limit: int = 30) -> list[dict[str, Any]]:
@@ -425,7 +621,7 @@ def get_all_favorites_with_users(limit: int = 30) -> list[dict[str, Any]]:
 def get_visitors_stats(limit: int = 25) -> list[dict[str, Any]]:
     with _get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM users ORDER BY last_seen DESC LIMIT ?",
+            "SELECT * FROM users ORDER BY COALESCE(last_seen, last_active) DESC LIMIT ?",
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]
