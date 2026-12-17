@@ -61,6 +61,7 @@ class WizardFilter(StatesGroup):
 
 
 async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> None:
+    lot_num = str(lot.get("lot_number") or "")
     file_id = (lot.get("tg_file_id") or "").strip()
     photo_url = (lot.get("photo") or "").strip()
 
@@ -71,8 +72,8 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
                 timeout=8.0,
             )
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.warning("send_photo by file_id failed (lot=%s): %s", lot_num, exc)
 
     if photo_url:
         try:
@@ -83,12 +84,12 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
             if sent_msg.photo:
                 await asyncio.to_thread(
                     save_lot_file_id,
-                    lot.get("lot_number", ""),
+                    lot_num,
                     sent_msg.photo[-1].file_id,
                 )
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.warning("send_photo by url failed (lot=%s, url=%s): %s", lot_num, photo_url, exc)
 
         try:
             timeout = aiohttp.ClientTimeout(total=8)
@@ -109,7 +110,7 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
                         if len(img_bytes) > 2048:
                             photo_file = BufferedInputFile(
                                 img_bytes,
-                                filename=f"{lot.get('lot_number', 'lot')}.jpg",
+                                filename=f"{lot_num or 'lot'}.jpg",
                             )
                             sent_msg = await asyncio.wait_for(
                                 message.answer_photo(photo=photo_file, caption=caption, reply_markup=kb),
@@ -118,12 +119,17 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
                             if sent_msg.photo:
                                 await asyncio.to_thread(
                                     save_lot_file_id,
-                                    lot.get("lot_number", ""),
+                                    lot_num,
                                     sent_msg.photo[-1].file_id,
                                 )
                             return
-        except Exception:
-            pass
+                        logging.warning("downloaded image too small (lot=%s, bytes=%s)", lot_num, len(img_bytes))
+                    else:
+                        logging.warning("image download bad status/type (lot=%s, status=%s, ctype=%s)", lot_num, resp.status, ctype)
+        except Exception as exc:
+            logging.warning("image download failed (lot=%s, url=%s): %s", lot_num, photo_url, exc)
+    else:
+        logging.info("lot has empty photo url (lot=%s, title=%s)", lot_num, lot.get("title"))
 
     await message.answer(caption, reply_markup=kb)
 
