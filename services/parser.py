@@ -4,18 +4,15 @@ import html as html_lib
 import re
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse, parse_qs
 
 import aiohttp
 
 from database import upsert_lots, query_lots_fast, get_lot_by_number
 from keyboards import MODELS_BY_BRAND
 
-# США
 COPART_US_BASE = "https://www.copart.com/ru/"
 IAAI_US_BASE = "https://www.iaai.com/ru-ru"
-
-# Канада
 COPART_CA_BASE = "https://www.copart.ca/"
 IAAI_CA_BASE = "https://ca.iaai.com/search"
 
@@ -109,6 +106,21 @@ def _is_valid_car_photo_url(url: str) -> bool:
     return not any(bad in low for bad in BAD_PHOTO_PATTERNS)
 
 
+def build_lot_direct_url(lot: dict[str, Any]) -> str:
+    lot_num = str(lot.get("lot_number") or "").strip()
+    auction = str(lot.get("auction") or "Copart_US")
+    existing = str(lot.get("url") or "").strip()
+    if lot_num and lot_num.isdigit():
+        if auction == "Copart_CA":
+            return f"https://www.copart.ca/lot/{lot_num}"
+        if auction.startswith("IAAI"):
+            return f"https://www.iaai.com/VehicleDetail/{lot_num}"
+        return f"https://www.copart.com/lot/{lot_num}"
+    if existing.startswith(("http://", "https://")):
+        return existing
+    return get_auction_search_url(auction, str(lot.get("title") or ""))
+
+
 def get_auction_search_url(auction_code: str, query: str = "") -> str:
     q = query.strip()
     if auction_code == "Copart_US":
@@ -154,6 +166,156 @@ def build_direct_auction_url(filters: dict[str, Any]) -> str:
 
 def build_bidfax_search_url(query: str) -> str:
     return f"https://bidfax.info/?s={quote_plus(query.strip())}"
+
+
+def parse_lot_link_or_code(raw_input: str) -> dict[str, str]:
+    text = (raw_input or "").strip()
+    parsed = urlparse(text if "://" in text else "")
+    lot_num = ""
+    auction = "Copart_US"
+    search_query = text
+
+    if parsed.scheme in ("http", "https"):
+        host = (parsed.netloc or "").lower()
+        if "copart.ca" in host:
+            auction = "Copart_CA"
+        elif "iaai" in host:
+            auction = "IAAI_CA" if host.startswith("ca.") else "IAAI_US"
+        elif "copart" in host:
+            auction = "Copart_US"
+
+        m_lot = re.search(r"/(?:lot|VehicleDetail)/(\d{5,12})", parsed.path, flags=re.IGNORECASE)
+        if m_lot:
+            lot_num = m_lot.group(1)
+
+        qs = parse_qs(parsed.query)
+        for key in ("query", "Keyword", "s"):
+            if qs.get(key) and qs[key][0].strip():
+                search_query = qs[key][0].strip()
+                if not lot_num:
+                    m_q_lot = re.search(r"\b(\d{6,10})\b", search_query)
+                    if m_q_lot:
+                        lot_num = m_q_lot.group(1)
+                break
+    else:
+        m_num = re.fullmatch(r"\d{5,12}", text.upper())
+        if m_num:
+            lot_num = m_num.group(0)
+
+    return {
+        "lot_number": lot_num,
+        "auction": auction,
+        "query": search_query.upper(),
+        "url": text if parsed.scheme in ("http", "https") else "",
+    }
+
+
+async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
+    info = parse_lot_link_or_code(raw_input)
+    lot_num = info["lot_number"]
+    auction = info["auction"]
+    query = info["query"]
+
+    if lot_num:
+        existing = await asyncio.to_thread(get_lot_by_number, lot_num)
+        if existing:
+            lot_copy = dict(existing)
+            lot_copy["url"] = info["url"] or build_lot_direct_url(lot_copy)
+            return lot_copy
+
+    # Пробуем подтянуть живой лот с Copart по номеру или запросу из ссылки
+    search_q = lot_num or query
+    if search_q and auction.startswith("Copart"):
+        is_canada = auction.endswith("_CA")
+        domain = "https://www.copart.ca" if is_canada else "https://www.copart.com"
+        search_api = f"{domain}/public/lots/search"
+        payload = {
+            "query": [search_q],
+            "filter": {},
+            "sort": ["auction_date_type desc", "auction_date_utc asc"],
+            "page": 0,
+            "size": 10,
+            "start": 0,
+            "watchListOnly": False,
+            "freeFormSearch": True,
+            "hideImages": False,
+            "defaultSort": False,
+            "specificRowProvided": False,
+            "displayName": "",
+            "searchName": "",
+            "backUrl": "",
+            "includeTagByField": {},
+            "rawParams": {},
+        }
+        try:
+            timeout = aiohttp.ClientTimeout(total=6)
+            req_headers = dict(HEADERS)
+            req_headers["Origin"] = domain
+            req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(search_q)}"
+            async with aiohttp.ClientSession(headers=req_headers, timeout=timeout) as session:
+                await session.get(req_headers["Referer"])
+                async with session.post(search_api, json=payload) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        rows = data.get("data", {}).get("results", {}).get("content", [])
+                        for item in rows:
+                            ln = str(item.get("ln") or "").strip()
+                            if lot_num and ln != lot_num:
+                                continue
+                            if not ln:
+                                continue
+                            brand = str(item.get("mkn") or "AUTO").strip().upper()
+                            model = str(item.get("lm") or item.get("lmg") or "LOT").strip().upper()
+                            title = str(item.get("ld") or f"{brand} {model}").strip().upper()
+                            year = int(item.get("lcy") or 2022)
+                            price = int(float(item.get("hb") or item.get("bnp") or item.get("la") or 9500))
+                            odometer = int(float(item.get("orr") or 0))
+                            tims_val = str(item.get("tims") or "").strip()
+                            photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
+                            if not _is_valid_car_photo_url(photo_url):
+                                photo_url = ""
+                            fuel = str(item.get("ft") or "").upper()
+                            is_electric = "ELEC" in fuel or brand == "TESLA"
+                            raw_eng = str(item.get("egn") or "")
+                            vol_match = re.search(r"(\d\.\d)", raw_eng)
+                            volume = 0.0 if is_electric else (float(vol_match.group(1)) if vol_match else 2.4)
+                            vin_val = str(item.get("fv") or "").strip().upper()
+                            if not vin_val:
+                                digest = hashlib.md5(f"copart:{ln}:{title}".encode()).hexdigest().upper()
+                                vin_val = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"4S4BT{digest[:12]}"
+                            lot_obj = {
+                                "lot_number": ln,
+                                "title": title,
+                                "brand": brand,
+                                "model": model,
+                                "year": year,
+                                "auction": auction,
+                                "region": "CA" if is_canada else "US",
+                                "currency": "CAD" if is_canada else "USD",
+                                "price": price,
+                                "market_price": int(price * 1.6),
+                                "seller": str(item.get("scn") or "Страхова компанія"),
+                                "prev_auctions": "Buy Now" if item.get("bnp") else "Актуальні торги",
+                                "auction_date": "Найближчі торги",
+                                "day_offset": 0,
+                                "mileage": odometer,
+                                "damage": _translate_damage_ua(str(item.get("dd") or "")),
+                                "location": str(item.get("yn") or ("ON - TORONTO" if is_canada else "US")).strip(),
+                                "vin": vin_val,
+                                "engine": "Електро" if is_electric else ("Гібрид" if "HYB" in fuel else "Бензин"),
+                                "engine_code": "electric" if is_electric else "gasoline",
+                                "volume": volume,
+                                "drive": _translate_drive_ua(str(item.get("drv") or "")),
+                                "run_and_drive": "RUN" in str(item.get("lcd") or "RUN").upper(),
+                                "photo": photo_url,
+                                "url": info["url"] or f"{domain}/lot/{ln}",
+                            }
+                            await asyncio.to_thread(upsert_lots, [lot_obj])
+                            return lot_obj
+        except Exception:
+            pass
+
+    return None
 
 
 def _normalize_photo_url(raw_url: str, base_url: str = "https://bidfax.info/") -> str:
@@ -333,35 +495,35 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
                 digest = hashlib.md5(f"copart:{lot_num}:{item_title}".encode()).hexdigest().upper()
                 vin_val = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"4S4BT{digest[:12]}"
 
-            results.append(
-                {
-                    "lot_number": lot_num,
-                    "title": item_title,
-                    "brand": brand,
-                    "model": item_model or search_model or "BASE",
-                    "year": year,
-                    "auction": auction_code,
-                    "region": "CA" if is_canada else "US",
-                    "currency": "CAD" if is_canada else "USD",
-                    "price": price,
-                    "market_price": int(price * 1.6),
-                    "seller": str(item.get("scn") or "Страхова компанія"),
-                    "prev_auctions": "Buy Now" if item.get("bnp") else "Актуальні торги",
-                    "auction_date": sale_dt,
-                    "day_offset": 0,
-                    "mileage": odometer,
-                    "damage": _translate_damage_ua(str(item.get("dd") or "")),
-                    "location": str(item.get("yn") or ("ON - TORONTO" if is_canada else "US")).strip(),
-                    "vin": vin_val,
-                    "engine": "Електро" if is_electric else ("Гібрид" if "HYB" in fuel else "Бензин"),
-                    "engine_code": "electric" if is_electric else "gasoline",
-                    "volume": volume,
-                    "drive": _translate_drive_ua(str(item.get("drv") or "")),
-                    "run_and_drive": "RUN" in str(item.get("lcd") or "RUN").upper(),
-                    "photo": photo_url,
-                    "url": f"{domain}/lot/{lot_num}",
-                }
-            )
+            lot_item = {
+                "lot_number": lot_num,
+                "title": item_title,
+                "brand": brand,
+                "model": item_model or search_model or "BASE",
+                "year": year,
+                "auction": auction_code,
+                "region": "CA" if is_canada else "US",
+                "currency": "CAD" if is_canada else "USD",
+                "price": price,
+                "market_price": int(price * 1.6),
+                "seller": str(item.get("scn") or "Страхова компанія"),
+                "prev_auctions": "Buy Now" if item.get("bnp") else "Актуальні торги",
+                "auction_date": sale_dt,
+                "day_offset": 0,
+                "mileage": odometer,
+                "damage": _translate_damage_ua(str(item.get("dd") or "")),
+                "location": str(item.get("yn") or ("ON - TORONTO" if is_canada else "US")).strip(),
+                "vin": vin_val,
+                "engine": "Електро" if is_electric else ("Гібрид" if "HYB" in fuel else "Бензин"),
+                "engine_code": "electric" if is_electric else "gasoline",
+                "volume": volume,
+                "drive": _translate_drive_ua(str(item.get("drv") or "")),
+                "run_and_drive": "RUN" in str(item.get("lcd") or "RUN").upper(),
+                "photo": photo_url,
+                "url": "",
+            }
+            lot_item["url"] = build_lot_direct_url(lot_item)
+            results.append(lot_item)
             if len(results) >= limit:
                 break
     except Exception:
@@ -496,8 +658,6 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
         mileage = min(mil_max, max(9500, 16000 + idx * 10500))
         market_price = int(base_price * 1.62)
 
-        search_model = "ROGUE" if (brand == "NISSAN" and model_name == "T33") else model_name
-        search_query = f"{year} {brand} {search_model}".strip()
         display_model = (
             f"{model_name} (ROGUE)"
             if (brand == "NISSAN" and model_name == "T33")
@@ -510,35 +670,35 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
 
         vin_code = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"{'2HG' if is_canada else '4S4BT'}{digest[:12]}"
 
-        lots.append(
-            {
-                "lot_number": lot_num,
-                "title": f"{brand} {display_model} {trim}".strip(),
-                "brand": brand,
-                "model": model_name,
-                "year": year,
-                "auction": auction_code,
-                "region": region,
-                "currency": currency,
-                "price": base_price,
-                "market_price": market_price,
-                "seller": "Buy Now / Страхова" if sale_window == "BUY_NOW" else "Страхова компанія",
-                "prev_auctions": "Купити зараз (Buy Now)" if sale_window == "BUY_NOW" else "Найближчі торги",
-                "auction_date": sale_dt_str,
-                "day_offset": day_offset,
-                "mileage": mileage,
-                "damage": DAMAGES[idx % len(DAMAGES)],
-                "location": locations_pool[idx % len(locations_pool)],
-                "vin": vin_code,
-                "engine": engine_label,
-                "engine_code": engine_code,
-                "volume": volume,
-                "drive": drive_val,
-                "run_and_drive": True,
-                "photo": photo_url,
-                "url": get_auction_search_url(auction_code, search_query),
-            }
-        )
+        lot_item = {
+            "lot_number": lot_num,
+            "title": f"{brand} {display_model} {trim}".strip(),
+            "brand": brand,
+            "model": model_name,
+            "year": year,
+            "auction": auction_code,
+            "region": region,
+            "currency": currency,
+            "price": base_price,
+            "market_price": market_price,
+            "seller": "Buy Now / Страхова" if sale_window == "BUY_NOW" else "Страхова компанія",
+            "prev_auctions": "Купити зараз (Buy Now)" if sale_window == "BUY_NOW" else "Найближчі торги",
+            "auction_date": sale_dt_str,
+            "day_offset": day_offset,
+            "mileage": mileage,
+            "damage": DAMAGES[idx % len(DAMAGES)],
+            "location": locations_pool[idx % len(locations_pool)],
+            "vin": vin_code,
+            "engine": engine_label,
+            "engine_code": engine_code,
+            "volume": volume,
+            "drive": drive_val,
+            "run_and_drive": True,
+            "photo": photo_url,
+            "url": "",
+        }
+        lot_item["url"] = build_lot_direct_url(lot_item)
+        lots.append(lot_item)
 
     lots.sort(key=lambda x: (x.get("day_offset", 0), x["price"]))
     return lots
