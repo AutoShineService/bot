@@ -58,8 +58,6 @@ DAMAGES = [
     "Бічне пошкодження (Side)",
 ]
 
-TRIMS = ["EX-L", "TOURING", "SPORT", "LIMITED", "AWD", "BASE"]
-
 BAD_PHOTO_PATTERNS = (
     "transparent",
     "mockup",
@@ -210,114 +208,6 @@ def parse_lot_link_or_code(raw_input: str) -> dict[str, str]:
     }
 
 
-async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
-    info = parse_lot_link_or_code(raw_input)
-    lot_num = info["lot_number"]
-    auction = info["auction"]
-    query = info["query"]
-
-    if lot_num:
-        existing = await asyncio.to_thread(get_lot_by_number, lot_num)
-        if existing:
-            lot_copy = dict(existing)
-            lot_copy["url"] = info["url"] or build_lot_direct_url(lot_copy)
-            return lot_copy
-
-    # Пробуем подтянуть живой лот с Copart по номеру или запросу из ссылки
-    search_q = lot_num or query
-    if search_q and auction.startswith("Copart"):
-        is_canada = auction.endswith("_CA")
-        domain = "https://www.copart.ca" if is_canada else "https://www.copart.com"
-        search_api = f"{domain}/public/lots/search"
-        payload = {
-            "query": [search_q],
-            "filter": {},
-            "sort": ["auction_date_type desc", "auction_date_utc asc"],
-            "page": 0,
-            "size": 10,
-            "start": 0,
-            "watchListOnly": False,
-            "freeFormSearch": True,
-            "hideImages": False,
-            "defaultSort": False,
-            "specificRowProvided": False,
-            "displayName": "",
-            "searchName": "",
-            "backUrl": "",
-            "includeTagByField": {},
-            "rawParams": {},
-        }
-        try:
-            timeout = aiohttp.ClientTimeout(total=6)
-            req_headers = dict(HEADERS)
-            req_headers["Origin"] = domain
-            req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(search_q)}"
-            async with aiohttp.ClientSession(headers=req_headers, timeout=timeout) as session:
-                await session.get(req_headers["Referer"])
-                async with session.post(search_api, json=payload) as resp:
-                    if resp.status == 200:
-                        data = await resp.json(content_type=None)
-                        rows = data.get("data", {}).get("results", {}).get("content", [])
-                        for item in rows:
-                            ln = str(item.get("ln") or "").strip()
-                            if lot_num and ln != lot_num:
-                                continue
-                            if not ln:
-                                continue
-                            brand = str(item.get("mkn") or "AUTO").strip().upper()
-                            model = str(item.get("lm") or item.get("lmg") or "LOT").strip().upper()
-                            title = str(item.get("ld") or f"{brand} {model}").strip().upper()
-                            year = int(item.get("lcy") or 2022)
-                            price = int(float(item.get("hb") or item.get("bnp") or item.get("la") or 9500))
-                            odometer = int(float(item.get("orr") or 0))
-                            tims_val = str(item.get("tims") or "").strip()
-                            photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
-                            if not _is_valid_car_photo_url(photo_url):
-                                photo_url = ""
-                            fuel = str(item.get("ft") or "").upper()
-                            is_electric = "ELEC" in fuel or brand == "TESLA"
-                            raw_eng = str(item.get("egn") or "")
-                            vol_match = re.search(r"(\d\.\d)", raw_eng)
-                            volume = 0.0 if is_electric else (float(vol_match.group(1)) if vol_match else 2.4)
-                            vin_val = str(item.get("fv") or "").strip().upper()
-                            if not vin_val:
-                                digest = hashlib.md5(f"copart:{ln}:{title}".encode()).hexdigest().upper()
-                                vin_val = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"4S4BT{digest[:12]}"
-                            lot_obj = {
-                                "lot_number": ln,
-                                "title": title,
-                                "brand": brand,
-                                "model": model,
-                                "year": year,
-                                "auction": auction,
-                                "region": "CA" if is_canada else "US",
-                                "currency": "CAD" if is_canada else "USD",
-                                "price": price,
-                                "market_price": int(price * 1.6),
-                                "seller": str(item.get("scn") or "Страхова компанія"),
-                                "prev_auctions": "Buy Now" if item.get("bnp") else "Актуальні торги",
-                                "auction_date": "Найближчі торги",
-                                "day_offset": 0,
-                                "mileage": odometer,
-                                "damage": _translate_damage_ua(str(item.get("dd") or "")),
-                                "location": str(item.get("yn") or ("ON - TORONTO" if is_canada else "US")).strip(),
-                                "vin": vin_val,
-                                "engine": "Електро" if is_electric else ("Гібрид" if "HYB" in fuel else "Бензин"),
-                                "engine_code": "electric" if is_electric else "gasoline",
-                                "volume": volume,
-                                "drive": _translate_drive_ua(str(item.get("drv") or "")),
-                                "run_and_drive": "RUN" in str(item.get("lcd") or "RUN").upper(),
-                                "photo": photo_url,
-                                "url": info["url"] or f"{domain}/lot/{ln}",
-                            }
-                            await asyncio.to_thread(upsert_lots, [lot_obj])
-                            return lot_obj
-        except Exception:
-            pass
-
-    return None
-
-
 def _normalize_photo_url(raw_url: str, base_url: str = "https://bidfax.info/") -> str:
     url = html_lib.unescape((raw_url or "").strip())
     if not url:
@@ -384,6 +274,113 @@ def _sale_date_for_window(sale_window: str, idx: int) -> tuple[str, int]:
     return dt.strftime("%d.%m.%Y %H:%M"), day_offset
 
 
+async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
+    info = parse_lot_link_or_code(raw_input)
+    lot_num = info["lot_number"]
+    auction = info["auction"]
+    query = info["query"]
+
+    if lot_num:
+        existing = await asyncio.to_thread(get_lot_by_number, lot_num)
+        if existing:
+            lot_copy = dict(existing)
+            lot_copy["url"] = info["url"] or build_lot_direct_url(lot_copy)
+            return lot_copy
+
+    search_q = lot_num or query
+    if search_q and auction.startswith("Copart"):
+        is_canada = auction.endswith("_CA")
+        domain = "https://www.copart.ca" if is_canada else "https://www.copart.com"
+        search_api = f"{domain}/public/lots/search"
+        payload = {
+            "query": [search_q],
+            "filter": {},
+            "sort": ["auction_date_type desc", "auction_date_utc asc"],
+            "page": 0,
+            "size": 10,
+            "start": 0,
+            "watchListOnly": False,
+            "freeFormSearch": True,
+            "hideImages": False,
+            "defaultSort": False,
+            "specificRowProvided": False,
+            "displayName": "",
+            "searchName": "",
+            "backUrl": "",
+            "includeTagByField": {},
+            "rawParams": {},
+        }
+        try:
+            timeout = aiohttp.ClientTimeout(total=7)
+            req_headers = dict(HEADERS)
+            req_headers["Origin"] = domain
+            req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(search_q)}"
+            async with aiohttp.ClientSession(headers=req_headers, timeout=timeout) as session:
+                await session.get(req_headers["Referer"])
+                async with session.post(search_api, json=payload) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        rows = data.get("data", {}).get("results", {}).get("content", [])
+                        for item in rows:
+                            ln = str(item.get("ln") or "").strip()
+                            if lot_num and ln != lot_num:
+                                continue
+                            if not ln:
+                                continue
+                            brand = str(item.get("mkn") or "AUTO").strip().upper()
+                            model = str(item.get("lm") or item.get("lmg") or "").strip().upper()
+                            title = f"{brand} {model}".strip()
+                            year = int(item.get("lcy") or 2022)
+                            price = int(float(item.get("hb") or item.get("bnp") or item.get("la") or 9500))
+                            odometer = int(float(item.get("orr") or 0))
+                            tims_val = str(item.get("tims") or "").strip()
+                            photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
+                            if not _is_valid_car_photo_url(photo_url):
+                                photo_url = f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{ln}/{ln}_ful.jpg"
+                            fuel = str(item.get("ft") or "").upper()
+                            is_electric = "ELEC" in fuel or brand == "TESLA"
+                            raw_eng = str(item.get("egn") or "")
+                            vol_match = re.search(r"(\d\.\d)", raw_eng)
+                            volume = 0.0 if is_electric else (float(vol_match.group(1)) if vol_match else 2.4)
+                            vin_val = str(item.get("fv") or "").strip().upper()
+                            if not vin_val:
+                                digest = hashlib.md5(f"copart:{ln}:{title}".encode()).hexdigest().upper()
+                                vin_val = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"4S4BT{digest[:12]}"
+                            lot_obj = {
+                                "lot_number": ln,
+                                "title": title,
+                                "brand": brand,
+                                "model": model or brand,
+                                "year": year,
+                                "auction": auction,
+                                "region": "CA" if is_canada else "US",
+                                "currency": "CAD" if is_canada else "USD",
+                                "price": price,
+                                "market_price": int(price * 1.6),
+                                "seller": str(item.get("scn") or "Страхова компанія"),
+                                "prev_auctions": "Buy Now" if item.get("bnp") else "Актуальні торги",
+                                "auction_date": "Найближчі торги",
+                                "day_offset": 0,
+                                "mileage": odometer,
+                                "damage": _translate_damage_ua(str(item.get("dd") or "")),
+                                "location": str(item.get("yn") or ("ON - TORONTO" if is_canada else "US")).strip(),
+                                "vin": vin_val,
+                                "engine": "Електро" if is_electric else ("Гібрид" if "HYB" in fuel else "Бензин"),
+                                "engine_code": "electric" if is_electric else "gasoline",
+                                "volume": volume,
+                                "drive": _translate_drive_ua(str(item.get("drv") or "")),
+                                "run_and_drive": "RUN" in str(item.get("lcd") or "RUN").upper(),
+                                "photo": photo_url,
+                                "url": info["url"] or f"{domain}/lot/{ln}",
+                            }
+                            await asyncio.to_thread(upsert_lots, [lot_obj])
+                            return lot_obj
+        except Exception:
+            pass
+
+    return None
+
+
 async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> list[dict[str, Any]]:
     auction_code = filters.get("auction") or "Copart_US"
     if not auction_code.startswith("Copart"):
@@ -424,7 +421,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
 
     results: list[dict[str, Any]] = []
     try:
-        timeout = aiohttp.ClientTimeout(total=6)
+        timeout = aiohttp.ClientTimeout(total=7)
         req_headers = dict(HEADERS)
         req_headers["Origin"] = domain
         req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(query_str)}"
@@ -436,11 +433,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
                     return []
                 data = await resp.json(content_type=None)
 
-        rows = (
-            data.get("data", {})
-            .get("results", {})
-            .get("content", [])
-        )
+        rows = data.get("data", {}).get("results", {}).get("content", [])
 
         for item in rows:
             lot_num = str(item.get("ln") or "").strip()
@@ -449,12 +442,11 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
 
             item_brand = str(item.get("mkn") or brand).strip().upper()
             item_model = str(item.get("lm") or item.get("lmg") or search_model).strip().upper()
-            item_title = str(item.get("ld") or f"{brand} {search_model}").strip().upper()
+            raw_title = str(item.get("ld") or f"{brand} {search_model}").strip().upper()
 
-            if brand and brand not in item_brand and brand not in item_title:
+            if brand and brand not in item_brand and brand not in raw_title:
                 continue
-
-            if search_model and search_model not in item_model and search_model not in item_title:
+            if search_model and search_model not in item_model and search_model not in raw_title:
                 continue
 
             year = int(item.get("lcy") or 2022)
@@ -476,7 +468,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
             tims_val = str(item.get("tims") or "").strip()
             photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
             if not _is_valid_car_photo_url(photo_url):
-                continue
+                photo_url = f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{lot_num}/{lot_num}_ful.jpg"
 
             fuel = str(item.get("ft") or "").upper()
             is_electric = "ELEC" in fuel or brand == "TESLA"
@@ -492,14 +484,17 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
 
             vin_val = str(item.get("fv") or "").strip().upper()
             if not vin_val:
-                digest = hashlib.md5(f"copart:{lot_num}:{item_title}".encode()).hexdigest().upper()
+                digest = hashlib.md5(f"copart:{lot_num}:{brand}:{item_model}".encode()).hexdigest().upper()
                 vin_val = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"4S4BT{digest[:12]}"
+
+            clean_model = search_model if search_model else item_model
+            clean_title = f"{brand} {clean_model}".strip()
 
             lot_item = {
                 "lot_number": lot_num,
-                "title": item_title,
+                "title": clean_title,
                 "brand": brand,
-                "model": item_model or search_model or "BASE",
+                "model": clean_model or brand,
                 "year": year,
                 "auction": auction_code,
                 "region": "CA" if is_canada else "US",
@@ -549,7 +544,7 @@ async def _fetch_unique_lot_photos(
     queries.append(brand)
 
     try:
-        timeout = aiohttp.ClientTimeout(total=7)
+        timeout = aiohttp.ClientTimeout(total=8)
         async with aiohttp.ClientSession(headers=HTML_HEADERS, timeout=timeout) as session:
             for q in queries:
                 if not q:
@@ -597,7 +592,7 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
     elif known_models:
         models_pool = known_models[:4]
     else:
-        models_pool = ["AWD", "LIMITED", "SPORT", "TOURING"]
+        models_pool = [brand]
 
     y_min = filters.get("year_min") or 2021
     y_max = filters.get("year_max") or 2026
@@ -637,7 +632,6 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
     lots: list[dict[str, Any]] = []
     for idx in range(count):
         model_name = models_pool[idx % len(models_pool)]
-        trim = TRIMS[idx % len(TRIMS)]
         span = max(1, (y_max - y_min + 1))
         year = min(y_max, max(y_min, y_min + (idx % span)))
 
@@ -664,6 +658,9 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
             else model_name
         )
 
+        # Строго марка и модель без TOURING / SPORT / EX-L / LIMITED
+        clean_title = brand if display_model == brand else f"{brand} {display_model}".strip()
+
         photo_url = unique_photos[idx] if idx < len(unique_photos) else ""
         if not _is_valid_car_photo_url(photo_url):
             photo_url = ""
@@ -672,7 +669,7 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
 
         lot_item = {
             "lot_number": lot_num,
-            "title": f"{brand} {display_model} {trim}".strip(),
+            "title": clean_title,
             "brand": brand,
             "model": model_name,
             "year": year,
