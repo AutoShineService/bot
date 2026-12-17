@@ -101,7 +101,6 @@ def init_db() -> None:
             """
         )
 
-        # Безопасные миграции для уже существующей БД
         _ensure_column(conn, "lots", "tg_file_id", "TEXT")
         _ensure_column(conn, "favorites", "username", "TEXT")
         _ensure_column(conn, "favorites", "full_name", "TEXT")
@@ -271,6 +270,10 @@ def save_lot_tg_file_id(lot_number: str, file_id: str) -> None:
     with _get_conn() as conn:
         conn.execute("UPDATE lots SET tg_file_id = ? WHERE lot_number = ?", (file_id, str(lot_number)))
         conn.commit()
+
+
+def save_lot_file_id(lot_number: str, file_id: str) -> None:
+    save_lot_tg_file_id(lot_number, file_id)
 
 
 def get_lot_by_number(lot_number: str) -> dict[str, Any] | None:
