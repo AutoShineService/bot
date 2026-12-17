@@ -1,6 +1,18 @@
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 
 from database import is_favorite
+
+MENU_BUTTON_TEXTS = {
+    "search": "🔍 Підбір авто",
+    "calc": "🧮 Калькулятор",
+    "favorites": "⭐ Обране",
+    "manager": "👨‍💼 Менеджер",
+}
 
 MODELS_BY_BRAND: dict[str, list[str]] = {
     "TESLA": ["MODEL 3", "MODEL Y", "MODEL S", "MODEL X"],
@@ -14,6 +26,22 @@ MODELS_BY_BRAND: dict[str, list[str]] = {
     "NISSAN": ["T33", "ROGUE", "SENTRA", "ALTIMA"],
     "VOLKSWAGEN": ["TIGUAN", "JETTA", "PASSAT", "ATLAS"],
 }
+
+
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text=MENU_BUTTON_TEXTS["search"]),
+                KeyboardButton(text=MENU_BUTTON_TEXTS["calc"]),
+            ],
+            [
+                KeyboardButton(text=MENU_BUTTON_TEXTS["favorites"]),
+                KeyboardButton(text=MENU_BUTTON_TEXTS["manager"]),
+            ],
+        ],
+        resize_keyboard=True,
+    )
 
 
 def build_lot_keyboard(
