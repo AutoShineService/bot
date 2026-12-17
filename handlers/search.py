@@ -31,6 +31,8 @@ from services.parser import (
     filter_live_lots,
     build_direct_auction_url,
     build_bidfax_search_url,
+    build_lot_direct_url,
+    fetch_lot_by_url_or_code,
 )
 from services.calculator import (
     estimate_turnkey_usd,
@@ -58,6 +60,14 @@ class WizardFilter(StatesGroup):
     drive = State()
     mileage = State()
     price = State()
+
+
+def _attach_target_links(lot: dict) -> tuple[dict, str]:
+    lot_copy = dict(lot)
+    lot_url = build_lot_direct_url(lot_copy)
+    lot_copy["url"] = lot_url
+    _, _, bidfax_url = estimate_bidfax_avg_sold(lot_copy)
+    return lot_copy, bidfax_url
 
 
 async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> None:
@@ -381,11 +391,11 @@ async def _execute_search(message: Message, state: FSMContext, edit_header: bool
         )
         kb.inline_keyboard.insert(
             2,
-            [InlineKeyboardButton(text="📊 Архів продажів Bidfax ↗", url=bidfax_all_url)],
+            [InlineKeyboardButton(text="📊 Пошук таких авто на Bidfax ↗", url=bidfax_all_url)],
         )
         await message.answer(
             f"На майданчику <b>{auc_label}</b> за вашими критеріями зараз немає вільних лотів.\n\n"
-            f"Ви можете подивитись усі пропозиції напряму на сайті аукціону або залишити заявку менеджеру — ми підберемо варіанти вручну 👇",
+            f"Ви можете подивитись пропозиції напряму на сайті аукціону (для повного доступу на аукціоні може знадобитись авторизація) або залишити заявку менеджеру 👇",
             reply_markup=kb,
         )
         return
@@ -393,21 +403,22 @@ async def _execute_search(message: Message, state: FSMContext, edit_header: bool
     shown = lots[:4]
     await message.answer(
         f"📋 <b>Знайдено {len(shown)} актуальні варіанти на {auc_label}</b>:\n"
-        f"Під кожним авто ви можете подивитись детальний прорахунок розмитнення, відкрити лот на аукціоні або зберегти в «Обране»."
+        f"Кнопка аукціону веде одразу на картку конкретного лоту (для перегляду закритих даних на аукціоні може бути потрібна авторизація), а Bidfax — на пошук таких авто."
     )
 
     for lot in shown:
-        turnkey = estimate_turnkey_usd(lot)
-        low_p, high_p, bidfax_url = estimate_bidfax_avg_sold(lot)
-        cur_sym = "CAD" if lot.get("currency") == "CAD" else "$"
+        lot_linked, bidfax_url = _attach_target_links(lot)
+        turnkey = estimate_turnkey_usd(lot_linked)
+        low_p, high_p, _ = estimate_bidfax_avg_sold(lot_linked)
+        cur_sym = "CAD" if lot_linked.get("currency") == "CAD" else "$"
         avg_p = int(round((low_p + high_p) / 2))
 
         caption = (
-            format_rich_lot_card(lot, turnkey_usd=turnkey)
+            format_rich_lot_card(lot_linked, turnkey_usd=turnkey)
             + f"\n📊 <b>Середня ціна таких авто на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
         )
-        kb = lot_buttons_kb(lot, bidfax_url=bidfax_url)
-        await _send_lot_message(message, lot, caption, kb)
+        kb = lot_buttons_kb(lot_linked, bidfax_url=bidfax_url)
+        await _send_lot_message(message, lot_linked, caption, kb)
 
     footer_kb = lead_manager_kb(summary)
     footer_kb.inline_keyboard.insert(
@@ -416,7 +427,7 @@ async def _execute_search(message: Message, state: FSMContext, edit_header: bool
     )
     footer_kb.inline_keyboard.insert(
         1,
-        [InlineKeyboardButton(text="📊 Історія цін на Bidfax ↗", url=bidfax_all_url)],
+        [InlineKeyboardButton(text="📊 Пошук таких авто на Bidfax ↗", url=bidfax_all_url)],
     )
     footer_kb.inline_keyboard.append(
         [InlineKeyboardButton(text="🔄 Новий пошук", callback_data="restart_search")]
@@ -491,10 +502,11 @@ async def toggle_fav_cb(callback: CallbackQuery) -> None:
     )
 
     if lot:
-        cur_sym = "CAD" if lot.get("currency") == "CAD" else "$"
-        car_title = html.escape(f"{lot.get('year', '')} {lot.get('title', '')}".strip())
-        price_str = f"{int(lot.get('price', 0)):,} {cur_sym}".replace(",", " ")
-        lot_url = lot.get("url") or ""
+        lot_linked, _ = _attach_target_links(lot)
+        cur_sym = "CAD" if lot_linked.get("currency") == "CAD" else "$"
+        car_title = html.escape(f"{lot_linked.get('year', '')} {lot_linked.get('title', '')}".strip())
+        price_str = f"{int(lot_linked.get('price', 0)):,} {cur_sym}".replace(",", " ")
+        lot_url = lot_linked.get("url") or ""
         notify_text = (
             "🛒 <b>Клієнт додав авто в «Обране» (кошик)!</b>\n\n"
             f"👤 <b>Клієнт:</b> {user_ref}\n"
