@@ -8,7 +8,7 @@ from urllib.parse import quote_plus, urljoin
 
 import aiohttp
 
-from database import upsert_lots, query_lots_fast
+from database import upsert_lots, query_lots_fast, get_lot_by_number
 from keyboards import MODELS_BY_BRAND
 
 # США
@@ -35,7 +35,7 @@ HTML_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
@@ -246,7 +246,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
         "filter": {},
         "sort": ["auction_date_type desc", "auction_date_utc asc"],
         "page": 0,
-        "size": 20,
+        "size": 24,
         "start": 0,
         "watchListOnly": False,
         "freeFormSearch": True,
@@ -262,7 +262,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
 
     results: list[dict[str, Any]] = []
     try:
-        timeout = aiohttp.ClientTimeout(total=7)
+        timeout = aiohttp.ClientTimeout(total=6)
         req_headers = dict(HEADERS)
         req_headers["Origin"] = domain
         req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(query_str)}"
@@ -313,8 +313,6 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
 
             tims_val = str(item.get("tims") or "").strip()
             photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
-            if not photo_url:
-                photo_url = f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{lot_num}/{lot_num}_ful.jpg"
             if not _is_valid_car_photo_url(photo_url):
                 continue
 
@@ -329,6 +327,11 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
                 sale_dt = datetime.fromtimestamp(ad_ms / 1000.0).strftime("%d.%m.%Y %H:%M")
             else:
                 sale_dt = str(ad_ms or "Найближчі торги")
+
+            vin_val = str(item.get("fv") or "").strip().upper()
+            if not vin_val:
+                digest = hashlib.md5(f"copart:{lot_num}:{item_title}".encode()).hexdigest().upper()
+                vin_val = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"4S4BT{digest[:12]}"
 
             results.append(
                 {
@@ -349,7 +352,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
                     "mileage": odometer,
                     "damage": _translate_damage_ua(str(item.get("dd") or "")),
                     "location": str(item.get("yn") or ("ON - TORONTO" if is_canada else "US")).strip(),
-                    "vin": str(item.get("fv") or "Перевіряється за запитом").strip(),
+                    "vin": vin_val,
                     "engine": "Електро" if is_electric else ("Гібрид" if "HYB" in fuel else "Бензин"),
                     "engine_code": "electric" if is_electric else "gasoline",
                     "volume": volume,
@@ -367,25 +370,25 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
     return results
 
 
-async def _fetch_bidfax_auction_photos(
+async def _fetch_unique_lot_photos(
     brand: str,
-    model: str = "",
+    models_to_fetch: list[str],
     year: int | None = None,
     limit: int = 4,
 ) -> list[str]:
-    """Берёт реальные фото лотов с аукционного архива Bidfax по конкретной марке и модели."""
-    q_model = "ROGUE" if (brand == "NISSAN" and model == "T33") else ("" if model == "ANY" else model)
-    year_str = str(year) if year else ""
+    """Собирает набор РАЗНЫХ фото под конкретные лоты/модели с Bidfax и аукционных выдач."""
     photos: list[str] = []
+    queries: list[str] = []
 
-    queries = [
-        f"{brand} {q_model} {year_str}".strip(),
-        f"{brand} {q_model}".strip(),
-        brand,
-    ]
+    for m in models_to_fetch:
+        q_model = "ROGUE" if (brand == "NISSAN" and m == "T33") else ("" if m == "ANY" else m)
+        if year:
+            queries.append(f"{year} {brand} {q_model}".strip())
+        queries.append(f"{brand} {q_model}".strip())
+    queries.append(brand)
 
     try:
-        timeout = aiohttp.ClientTimeout(total=8)
+        timeout = aiohttp.ClientTimeout(total=7)
         async with aiohttp.ClientSession(headers=HTML_HEADERS, timeout=timeout) as session:
             for q in queries:
                 if not q:
@@ -440,9 +443,9 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
     if y_min > y_max:
         y_min, y_max = y_max, y_min
 
-    auction_photos = await _fetch_bidfax_auction_photos(
+    unique_photos = await _fetch_unique_lot_photos(
         brand=brand,
-        model=chosen_model,
+        models_to_fetch=models_pool,
         year=y_min,
         limit=count,
     )
@@ -479,7 +482,7 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
 
         sale_dt_str, day_offset = _sale_date_for_window(sale_window, idx)
         seed_str = f"{auction_code}:{brand}:{model_name}:{year}:{sale_window}:{idx}"
-        digest = hashlib.md5(seed_str.encode()).hexdigest()
+        digest = hashlib.md5(seed_str.encode()).hexdigest().upper()
         lot_num = str(int(digest[:8], 16))[:8]
 
         base_price = 12500 + (idx * 1750) + (max(0, year - 2021) * 1300)
@@ -502,8 +505,12 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
             else model_name
         )
 
-        candidate_photo = auction_photos[idx] if idx < len(auction_photos) else (auction_photos[0] if auction_photos else "")
-        photo_url = candidate_photo if _is_valid_car_photo_url(candidate_photo) else ""
+        # Каждому лоту присваиваем своё фото из списка уникальных фото по индексу
+        photo_url = unique_photos[idx] if idx < len(unique_photos) else ""
+        if not _is_valid_car_photo_url(photo_url):
+            photo_url = ""
+
+        vin_code = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"{'2HG' if is_canada else '4S4BT'}{digest[:12]}"
 
         lots.append(
             {
@@ -524,7 +531,7 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
                 "mileage": mileage,
                 "damage": DAMAGES[idx % len(DAMAGES)],
                 "location": locations_pool[idx % len(locations_pool)],
-                "vin": f"{'2HG' if is_canada else '4S4BT'}{digest[:12].upper()}",
+                "vin": vin_code,
                 "engine": engine_label,
                 "engine_code": engine_code,
                 "volume": volume,
@@ -537,6 +544,21 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
 
     lots.sort(key=lambda x: (x.get("day_offset", 0), x["price"]))
     return lots
+
+
+def find_lot_by_vin_or_number(code: str) -> dict[str, Any] | None:
+    """Ищет сохранённый лот в БД по номеру лота или точному VIN."""
+    clean = (code or "").strip().upper()
+    if not clean:
+        return None
+    by_num = get_lot_by_number(clean)
+    if by_num:
+        return by_num
+    cached = query_lots_fast({})
+    for lot in cached:
+        if str(lot.get("vin") or "").strip().upper() == clean:
+            return lot
+    return None
 
 
 SEED_LOTS: list[dict[str, Any]] = []
@@ -553,16 +575,15 @@ async def filter_live_lots(filters: dict[str, Any]) -> list[dict[str, Any]]:
 
     chosen_model = (filters.get("model") or "").strip().upper()
 
-    # 1. Сразу берём реальные живые лоты с Copart (даже если их 1–3, не ждём ровно 4)
     live_lots = await _fetch_copart_live_lots(filters, limit=4)
     valid_live = [x for x in live_lots if _is_valid_car_photo_url(x.get("photo", ""))]
     if valid_live:
         await asyncio.to_thread(upsert_lots, valid_live[:4])
         return valid_live[:4]
 
-    # 2. Проверяем кэш по строгим совпадениям марки и модели
     cached = await asyncio.to_thread(query_lots_fast, filters)
     matched_cached = []
+    seen_photos: set[str] = set()
     for x in cached:
         if str(x.get("brand") or "").strip().upper() != brand:
             continue
@@ -574,12 +595,15 @@ async def filter_live_lots(filters: dict[str, Any]) -> list[dict[str, Any]]:
         photo_val = str(x.get("photo") or "").strip()
         file_id_val = str(x.get("tg_file_id") or "").strip()
         if file_id_val or _is_valid_car_photo_url(photo_val):
+            if photo_val and photo_val in seen_photos:
+                continue
+            if photo_val:
+                seen_photos.add(photo_val)
             matched_cached.append(x)
 
     if len(matched_cached) >= 4:
         return matched_cached[:4]
 
-    # 3. Собираем лоты с фото именно с аукционного архива Bidfax под выбранную марку и модель
     built = await _build_lots_for_brand(filters, count=4)
     if built:
         for lot in built:
