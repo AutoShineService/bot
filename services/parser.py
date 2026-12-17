@@ -376,7 +376,6 @@ async def _fetch_unique_lot_photos(
     year: int | None = None,
     limit: int = 4,
 ) -> list[str]:
-    """Собирает набор РАЗНЫХ фото под конкретные лоты/модели с Bidfax и аукционных выдач."""
     photos: list[str] = []
     queries: list[str] = []
 
@@ -505,7 +504,6 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
             else model_name
         )
 
-        # Каждому лоту присваиваем своё фото из списка уникальных фото по индексу
         photo_url = unique_photos[idx] if idx < len(unique_photos) else ""
         if not _is_valid_car_photo_url(photo_url):
             photo_url = ""
@@ -547,7 +545,6 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
 
 
 def find_lot_by_vin_or_number(code: str) -> dict[str, Any] | None:
-    """Ищет сохранённый лот в БД по номеру лота или точному VIN."""
     clean = (code or "").strip().upper()
     if not clean:
         return None
