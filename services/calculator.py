@@ -1,6 +1,8 @@
 from typing import Any
 from urllib.parse import quote_plus
 
+from config import CAD_TO_USD
+
 
 def build_bidfax_car_search_url(lot: dict[str, Any]) -> str:
     year = str(lot.get("year") or "").strip()
@@ -22,9 +24,9 @@ def calculate_ukraine_turnkey(
     region: str = "US",
     currency: str = "USD",
 ) -> dict[str, int]:
-    price_usd = int(round(lot_price * 0.78)) if currency.upper() == "CAD" else int(lot_price)
+    rate = CAD_TO_USD if currency.upper() == "CAD" else 1.0
+    price_usd = int(round(lot_price * rate)) if currency.upper() == "CAD" else int(lot_price)
 
-    # Аукционный сбор + доставка по суші/морю (оцінка)
     auction_fee = max(450, int(round(price_usd * 0.08 + 350)))
     shipping = 1650 if region.upper() == "US" else 1950
     broker_cert = 1150
@@ -40,12 +42,14 @@ def calculate_ukraine_turnkey(
         excise = int(round(base_rate * float(volume_l) * age))
         vat = int(round((price_usd + auction_fee + duty + excise) * 0.20))
 
-    total = price_usd + auction_fee + shipping + broker_cert + duty + excise + vat
+    customs_total = duty + excise + vat
+    total = price_usd + auction_fee + shipping + broker_cert + customs_total
     return {
         "lot_price_usd": price_usd,
         "auction_fee": auction_fee,
         "shipping": shipping,
         "broker_cert": broker_cert,
+        "customs_total": customs_total,
         "duty": duty,
         "excise": excise,
         "vat": vat,
@@ -57,7 +61,10 @@ def estimate_turnkey_usd(lot: dict[str, Any]) -> int:
     calc = calculate_ukraine_turnkey(
         lot_price=int(lot.get("price") or 8000),
         year=int(lot.get("year") or 2021),
-        engine_type=str(lot.get("engine_code") or ("electric" if str(lot.get("brand") or "").upper() == "TESLA" else "gasoline")),
+        engine_type=str(
+            lot.get("engine_code")
+            or ("electric" if str(lot.get("brand") or "").upper() == "TESLA" else "gasoline")
+        ),
         volume_l=float(lot.get("volume") or 2.0),
         region=str(lot.get("region") or "US"),
         currency=str(lot.get("currency") or "USD"),
