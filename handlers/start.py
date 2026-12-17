@@ -1,9 +1,10 @@
 import asyncio
+import logging
 import re
 import aiohttp
 from aiogram import Router, F
 from aiogram.filters import CommandStart
-from aiogram.types import Message, CallbackQuery, BufferedInputFile
+from aiogram.types import Message, BufferedInputFile
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 
@@ -30,6 +31,7 @@ from database import (
     get_lot_by_number,
     save_lot_file_id,
     get_user_favorites,
+    _connect,
 )
 
 router = Router()
@@ -45,7 +47,23 @@ class LookupStates(StatesGroup):
     query = State()
 
 
+def _find_lot_in_db(query: str) -> dict | None:
+    clean = (query or "").strip().upper()
+    if not clean:
+        return None
+    lot = get_lot_by_number(clean)
+    if lot:
+        return lot
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM lots WHERE UPPER(COALESCE(vin, '')) = ? LIMIT 1",
+            (clean,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> None:
+    lot_num = str(lot.get("lot_number") or "")
     file_id = (lot.get("tg_file_id") or "").strip()
     photo_url = (lot.get("photo") or "").strip()
 
@@ -53,61 +71,67 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
         try:
             await asyncio.wait_for(
                 message.answer_photo(photo=file_id, caption=caption, reply_markup=kb),
-                timeout=6.0,
+                timeout=8.0,
             )
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.warning("send_photo by file_id failed (lot=%s): %s", lot_num, exc)
 
     if photo_url:
         try:
             sent_msg = await asyncio.wait_for(
                 message.answer_photo(photo=photo_url, caption=caption, reply_markup=kb),
-                timeout=6.0,
+                timeout=8.0,
             )
             if sent_msg.photo:
                 await asyncio.to_thread(
                     save_lot_file_id,
-                    lot.get("lot_number", ""),
+                    lot_num,
                     sent_msg.photo[-1].file_id,
                 )
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.warning("send_photo by url failed (lot=%s, url=%s): %s", lot_num, photo_url, exc)
 
         try:
-            timeout = aiohttp.ClientTimeout(total=7)
+            timeout = aiohttp.ClientTimeout(total=8)
             dl_headers = {
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
-                "Referer": "https://bidfax.info/",
+                "Referer": "https://www.copart.com/",
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
             }
             async with aiohttp.ClientSession(headers=dl_headers, timeout=timeout) as session:
                 async with session.get(photo_url) as resp:
-                    if resp.status == 200:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if resp.status == 200 and ("image/" in ctype or not ctype):
                         img_bytes = await resp.read()
-                        if len(img_bytes) > 1024:
+                        if len(img_bytes) > 2048:
                             photo_file = BufferedInputFile(
                                 img_bytes,
-                                filename=f"{lot.get('lot_number', 'lot')}.jpg",
+                                filename=f"{lot_num or 'lot'}.jpg",
                             )
                             sent_msg = await asyncio.wait_for(
                                 message.answer_photo(photo=photo_file, caption=caption, reply_markup=kb),
-                                timeout=8.0,
+                                timeout=10.0,
                             )
                             if sent_msg.photo:
                                 await asyncio.to_thread(
                                     save_lot_file_id,
-                                    lot.get("lot_number", ""),
+                                    lot_num,
                                     sent_msg.photo[-1].file_id,
                                 )
                             return
-        except Exception:
-            pass
+                        logging.warning("downloaded image too small (lot=%s, bytes=%s)", lot_num, len(img_bytes))
+                    else:
+                        logging.warning("image download bad status/type (lot=%s, status=%s, ctype=%s)", lot_num, resp.status, ctype)
+        except Exception as exc:
+            logging.warning("image download failed (lot=%s, url=%s): %s", lot_num, photo_url, exc)
+    else:
+        logging.info("lot has empty photo url (lot=%s, title=%s)", lot_num, lot.get("title"))
 
     await message.answer(caption, reply_markup=kb)
 
@@ -264,23 +288,18 @@ async def cmd_lookup_result(message: Message, state: FSMContext) -> None:
         await message.answer("Будь ласка, введіть коректний VIN-код або номер лоту.")
         return
 
-    found = await asyncio.to_thread(get_lot_by_number, query)
-    if not found:
-        lots = await filter_live_lots({"brand": "KIA", "sale_window": "ANY"})
-        found = lots[0] if lots else None
+    found = await asyncio.to_thread(_find_lot_in_db, query)
 
     if not found:
         await message.answer(
-            f"Запит <code>{query}</code> прийнято. Відкрийте пошук на аукціоні або передайте номер менеджеру для повної перевірки по базах 👇",
+            f"Запит <code>{query}</code> не знайдено серед завантажених лотів. "
+            f"Натисніть кнопку нижче — менеджер перевірить VIN/лот по базах та аукціонах 👇",
             reply_markup=lead_manager_kb(f"Перевірити VIN / лот: {query}"),
         )
         return
 
     found = dict(found)
-    found["lot_number"] = query if query.isdigit() else found.get("lot_number", query)
-    if len(query) == 17:
-        found["vin"] = query
-    found["url"] = get_auction_search_url(found.get("auction", "Copart_US"), query)
+    found["url"] = found.get("url") or get_auction_search_url(found.get("auction", "Copart_US"), query)
 
     turnkey = estimate_turnkey_usd(found)
     low_p, high_p, bidfax_url = estimate_bidfax_avg_sold(found)
