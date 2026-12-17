@@ -68,7 +68,7 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
         try:
             await asyncio.wait_for(
                 message.answer_photo(photo=file_id, caption=caption, reply_markup=kb),
-                timeout=6.0,
+                timeout=8.0,
             )
             return
         except Exception:
@@ -78,7 +78,7 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
         try:
             sent_msg = await asyncio.wait_for(
                 message.answer_photo(photo=photo_url, caption=caption, reply_markup=kb),
-                timeout=6.0,
+                timeout=8.0,
             )
             if sent_msg.photo:
                 await asyncio.to_thread(
@@ -91,28 +91,29 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
             pass
 
         try:
-            timeout = aiohttp.ClientTimeout(total=7)
+            timeout = aiohttp.ClientTimeout(total=8)
             dl_headers = {
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
-                "Referer": "https://bidfax.info/",
+                "Referer": "https://www.copart.com/",
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
             }
             async with aiohttp.ClientSession(headers=dl_headers, timeout=timeout) as session:
                 async with session.get(photo_url) as resp:
-                    if resp.status == 200:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if resp.status == 200 and ("image/" in ctype or not ctype):
                         img_bytes = await resp.read()
-                        if len(img_bytes) > 1024:
+                        if len(img_bytes) > 2048:
                             photo_file = BufferedInputFile(
                                 img_bytes,
                                 filename=f"{lot.get('lot_number', 'lot')}.jpg",
                             )
                             sent_msg = await asyncio.wait_for(
                                 message.answer_photo(photo=photo_file, caption=caption, reply_markup=kb),
-                                timeout=8.0,
+                                timeout=10.0,
                             )
                             if sent_msg.photo:
                                 await asyncio.to_thread(
