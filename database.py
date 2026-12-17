@@ -60,6 +60,9 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_lots_search
             ON lots (auction, brand, model, year, price, mileage);
 
+            CREATE INDEX IF NOT EXISTS idx_lots_vin
+            ON lots (vin);
+
             CREATE TABLE IF NOT EXISTS subscriptions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -76,7 +79,6 @@ def init_db() -> None:
             );
             """
         )
-        # Мягкая миграция колонок, если база уже существовала
         cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(users)").fetchall()
@@ -159,10 +161,6 @@ def get_recent_users(limit: int = 30) -> list[dict[str, Any]]:
 
 
 def get_favorites_overview(limit_lots: int = 15) -> list[dict[str, Any]]:
-    """
-    Возвращает список лотов, которые есть в favorites, вместе со списком пользователей,
-    которые их добавили.
-    """
     with _connect() as conn:
         lot_rows = conn.execute(
             """
@@ -226,6 +224,7 @@ def upsert_lots(lots: list[dict[str, Any]]) -> None:
                     auction_date = excluded.auction_date,
                     region = excluded.region,
                     currency = excluded.currency,
+                    vin = COALESCE(NULLIF(excluded.vin, ''), lots.vin),
                     photo = COALESCE(NULLIF(excluded.photo, ''), lots.photo),
                     url = excluded.url,
                     updated_at = excluded.updated_at
