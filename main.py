@@ -1,15 +1,18 @@
 import asyncio
 import logging
+import os
 from typing import Any, Awaitable, Callable
-from aiogram import Bot, Dispatcher, BaseMiddleware
+
+from aiogram import BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import TelegramObject
+from aiohttp import web
 
 from config import BOT_TOKEN
 from database import init_db, register_user
-from handlers import start, search, manager
+from handlers import manager, search, start
 from services.parser import refresh_live_lots
 
 logging.basicConfig(
@@ -41,12 +44,26 @@ async def periodic_refresh_task() -> None:
             logging.warning(f"Ошибка фонового обновления лотов: {e}")
 
 
+# Заглушка веб-сервера для Render Free Web Service
+async def health_handler(request: web.Request) -> web.Response:
+    return web.Response(text="AutoShineImport Bot is running!")
+
+
 async def main() -> None:
     if not BOT_TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в файле .env")
+        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
 
     await asyncio.to_thread(init_db)
     await refresh_live_lots()
+
+    app = web.Application()
+    app.router.add_get("/", health_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 8080))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logging.info(f"Веб-заглушка запущена на порту {port}")
 
     bot = Bot(
         token=BOT_TOKEN,
@@ -67,6 +84,7 @@ async def main() -> None:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     finally:
         bg_task.cancel()
+        await runner.cleanup()
         await bot.session.close()
 
 
