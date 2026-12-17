@@ -20,9 +20,7 @@ async def _start_web_server() -> web.AppRunner:
     port = int(os.getenv("PORT", "10000"))
     app = web.Application()
     app.router.add_get("/", _health_handler)
-    app.router.add_head("/", _health_handler)
     app.router.add_get("/health", _health_handler)
-    app.router.add_head("/health", _health_handler)
 
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
@@ -53,7 +51,6 @@ async def main() -> None:
     dp.include_router(search.router)
     dp.include_router(manager.router)
 
-    # Небольшая задержка при рестарте даёт предыдущему инстансу завершить getUpdates
     await asyncio.sleep(2)
     await bot.delete_webhook(drop_pending_updates=False)
 
