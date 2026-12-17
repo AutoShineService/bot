@@ -103,6 +103,8 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
             logging.warning("send_photo by url failed (lot=%s, url=%s): %s", lot_num, photo_url, exc)
 
         try:
+            auc = str(lot.get("auction") or "")
+            referer = "https://www.copart.ca/" if auc.endswith("_CA") else "https://www.copart.com/"
             timeout = aiohttp.ClientTimeout(total=8)
             dl_headers = {
                 "User-Agent": (
@@ -110,7 +112,7 @@ async def _send_lot_message(message: Message, lot: dict, caption: str, kb) -> No
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
-                "Referer": "https://www.copart.com/",
+                "Referer": referer,
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
             }
             async with aiohttp.ClientSession(headers=dl_headers, timeout=timeout) as session:
