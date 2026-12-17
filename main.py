@@ -9,7 +9,7 @@ from aiogram.enums import ParseMode
 
 from config import BOT_TOKEN
 from database import init_db
-from handlers import start, search, manager
+from handlers import manager, search, start
 
 
 async def _health_handler(_request: web.Request) -> web.Response:
