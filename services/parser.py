@@ -95,7 +95,6 @@ BAD_PHOTO_PATTERNS = (
     "kitchen",
 )
 
-# Проверенные фото авто по брендам/моделям на случай блокировки парсеров с IP дата-центра
 MODEL_FALLBACK_PHOTOS: dict[str, list[str]] = {
     "TESLA": [
         "https://images.pexels.com/photos/12554296/pexels-photo-12554296.jpeg?auto=compress&cs=tinysrgb&w=1200",
