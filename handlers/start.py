@@ -21,7 +21,12 @@ from texts import (
     format_rich_lot_card,
     format_calc_breakdown,
 )
-from services.parser import filter_live_lots, get_auction_search_url
+from services.parser import (
+    filter_live_lots,
+    build_lot_direct_url,
+    fetch_lot_by_url_or_code,
+    parse_lot_link_or_code,
+)
 from services.calculator import (
     calculate_ukraine_turnkey,
     estimate_turnkey_usd,
@@ -164,17 +169,19 @@ async def cmd_hot_lots(message: Message, state: FSMContext) -> None:
         return
 
     for lot in lots[:3]:
-        turnkey = estimate_turnkey_usd(lot)
-        low_p, high_p, bidfax_url = estimate_bidfax_avg_sold(lot)
-        cur_sym = "CAD" if lot.get("currency") == "CAD" else "$"
+        lot_linked = dict(lot)
+        lot_linked["url"] = build_lot_direct_url(lot_linked)
+        turnkey = estimate_turnkey_usd(lot_linked)
+        low_p, high_p, bidfax_url = estimate_bidfax_avg_sold(lot_linked)
+        cur_sym = "CAD" if lot_linked.get("currency") == "CAD" else "$"
         avg_p = int(round((low_p + high_p) / 2))
 
         caption = (
-            format_rich_lot_card(lot, turnkey_usd=turnkey)
-            + f"\n📊 <b>Середня ціна на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
+            format_rich_lot_card(lot_linked, turnkey_usd=turnkey)
+            + f"\n📊 <b>Середня ціна таких авто на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
         )
-        kb = lot_buttons_kb(lot, bidfax_url=bidfax_url)
-        await _send_lot_message(message, lot, caption, kb)
+        kb = lot_buttons_kb(lot_linked, bidfax_url=bidfax_url)
+        await _send_lot_message(message, lot_linked, caption, kb)
 
 
 @router.message(F.text == "⭐ Обране")
@@ -191,16 +198,18 @@ async def cmd_favorites(message: Message, state: FSMContext) -> None:
 
     await message.answer(f"⭐ <b>Ваші збережені лоти ({len(fav_lots)}):</b>")
     for lot in fav_lots[:10]:
-        turnkey = estimate_turnkey_usd(lot)
-        low_p, high_p, bidfax_url = estimate_bidfax_avg_sold(lot)
-        cur_sym = "CAD" if lot.get("currency") == "CAD" else "$"
+        lot_linked = dict(lot)
+        lot_linked["url"] = build_lot_direct_url(lot_linked)
+        turnkey = estimate_turnkey_usd(lot_linked)
+        low_p, high_p, bidfax_url = estimate_bidfax_avg_sold(lot_linked)
+        cur_sym = "CAD" if lot_linked.get("currency") == "CAD" else "$"
         avg_p = int(round((low_p + high_p) / 2))
         caption = (
-            format_rich_lot_card(lot, turnkey_usd=turnkey)
-            + f"\n📊 <b>Середня ціна на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
+            format_rich_lot_card(lot_linked, turnkey_usd=turnkey)
+            + f"\n📊 <b>Середня ціна таких авто на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
         )
-        kb = lot_buttons_kb(lot, bidfax_url=bidfax_url)
-        await _send_lot_message(message, lot, caption, kb)
+        kb = lot_buttons_kb(lot_linked, bidfax_url=bidfax_url)
+        await _send_lot_message(message, lot_linked, caption, kb)
 
 
 @router.message(F.text == "🧮 Калькулятор розмитнення")
@@ -209,15 +218,37 @@ async def cmd_calc_start(message: Message, state: FSMContext) -> None:
     await state.set_state(CalcStates.price)
     await message.answer(
         "🧮 <b>Калькулятор вартості авто в Україні</b>\n\n"
-        "Крок 1 з 3 · Введіть ціну авто на аукціоні в <b>USD ($)</b> (наприклад: <b>8500</b>):",
+        "Крок 1 з 3 · Введіть ціну авто на аукціоні в <b>USD ($)</b> (наприклад: <b>8500</b>) "
+        "або надішліть <b>посилання / номер лоту</b>:",
     )
 
 
 @router.message(CalcStates.price, ~F.text.in_(MENU_BUTTON_TEXTS))
 async def calc_step_price(message: Message, state: FSMContext) -> None:
-    digits = re.sub(r"[^\d]", "", message.text or "")
+    raw_text = (message.text or "").strip()
+    if "http://" in raw_text or "https://" in raw_text or re.fullmatch(r"\d{6,10}", raw_text):
+        lot = await fetch_lot_by_url_or_code(raw_text)
+        if lot:
+            await state.clear()
+            calc = calculate_ukraine_turnkey(
+                lot_price=int(lot["price"]),
+                year=int(lot["year"]),
+                engine_type=str(lot.get("engine_code", "gasoline")),
+                volume_l=float(lot.get("volume", 2.0)),
+                region=str(lot.get("region", "US")),
+                currency=str(lot.get("currency", "USD")),
+            )
+            title = f"{lot['year']} {lot['title']} (Лот {lot['lot_number']})"
+            text = format_calc_breakdown(title, calc)
+            kb = lead_manager_kb(f"Розрахунок по посиланню/лоту {title}, ~{calc['total']}$ під ключ")
+            await message.answer(text, reply_markup=kb)
+            return
+
+    digits = re.sub(r"[^\d]", "", raw_text)
     if not digits:
-        await message.answer("Будь ласка, введіть ціну числом у доларах США, наприклад: <b>8500</b>")
+        await message.answer(
+            "Введіть ціну числом у USD (наприклад: <b>8500</b>) або надішліть коректне посилання/номер лоту:"
+        )
         return
     await state.update_data(price=int(digits))
     await state.set_state(CalcStates.year)
@@ -274,32 +305,36 @@ async def cmd_lookup_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(LookupStates.query)
     await message.answer(
-        "🔍 <b>Пошук за VIN-кодом або номером лоту</b>\n\n"
-        "Надішліть <b>VIN-код</b> (17 символів) або <b>номер лоту</b> з аукціону:",
+        "🔍 <b>Пошук за посиланням, VIN-кодом або номером лоту</b>\n\n"
+        "Надішліть <b>посилання на лот</b>, <b>VIN-код</b> (17 символів) або <b>номер лоту</b> з аукціону:",
     )
 
 
 @router.message(LookupStates.query, ~F.text.in_(MENU_BUTTON_TEXTS))
 async def cmd_lookup_result(message: Message, state: FSMContext) -> None:
-    query = (message.text or "").strip().upper()
+    raw_query = (message.text or "").strip()
+    query = raw_query.upper()
     await state.clear()
 
     if not query:
-        await message.answer("Будь ласка, введіть коректний VIN-код або номер лоту.")
+        await message.answer("Будь ласка, введіть коректне посилання, VIN-код або номер лоту.")
         return
 
-    found = await asyncio.to_thread(_find_lot_in_db, query)
+    parsed_info = parse_lot_link_or_code(raw_query)
+    found = await fetch_lot_by_url_or_code(raw_query)
+    if not found:
+        found = await asyncio.to_thread(_find_lot_in_db, parsed_info["lot_number"] or query)
 
     if not found:
         await message.answer(
             f"Запит <code>{query}</code> не знайдено серед завантажених лотів. "
-            f"Натисніть кнопку нижче — менеджер перевірить VIN/лот по базах та аукціонах 👇",
+            f"Натисніть кнопку нижче — менеджер перевірить VIN/лот по базах та аукціонах (для закритих розділів аукціону потрібна авторизація) 👇",
             reply_markup=lead_manager_kb(f"Перевірити VIN / лот: {query}"),
         )
         return
 
     found = dict(found)
-    found["url"] = found.get("url") or get_auction_search_url(found.get("auction", "Copart_US"), query)
+    found["url"] = parsed_info["url"] or build_lot_direct_url(found)
 
     turnkey = estimate_turnkey_usd(found)
     low_p, high_p, bidfax_url = estimate_bidfax_avg_sold(found)
@@ -310,7 +345,7 @@ async def cmd_lookup_result(message: Message, state: FSMContext) -> None:
     caption = (
         f"🔍 <b>Інформація за запитом ({auc_label}):</b>\n"
         + format_rich_lot_card(found, turnkey_usd=turnkey)
-        + f"\n📊 <b>Середня ціна на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
+        + f"\n📊 <b>Середня ціна таких авто на торгах (Bidfax):</b> ~{avg_p:,} {cur_sym} (від {low_p:,} до {high_p:,} {cur_sym})".replace(",", " ")
     )
     kb = lot_buttons_kb(found, bidfax_url=bidfax_url)
     await _send_lot_message(message, found, caption, kb)
