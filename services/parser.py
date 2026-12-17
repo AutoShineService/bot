@@ -4,11 +4,11 @@ import html as html_lib
 import re
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import quote_plus, urljoin, urlparse, parse_qs
+from urllib.parse import parse_qs, quote_plus, urljoin, urlparse
 
 import aiohttp
 
-from database import upsert_lots, query_lots_fast, get_lot_by_number
+from database import get_lot_by_number, query_lots_fast, upsert_lots
 from keyboards import MODELS_BY_BRAND
 
 COPART_US_BASE = "https://www.copart.com/ru/"
@@ -95,49 +95,6 @@ BAD_PHOTO_PATTERNS = (
     "kitchen",
 )
 
-MODEL_FALLBACK_PHOTOS: dict[str, list[str]] = {
-    "TESLA": [
-        "https://images.pexels.com/photos/12554296/pexels-photo-12554296.jpeg?auto=compress&cs=tinysrgb&w=1200",
-        "https://images.pexels.com/photos/13861401/pexels-photo-13861401.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-    "KIA": [
-        "https://images.pexels.com/photos/170811/pexels-photo-170811.jpeg?auto=compress&cs=tinysrgb&w=1200",
-        "https://images.pexels.com/photos/116675/pexels-photo-116675.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-    "BMW": [
-        "https://images.pexels.com/photos/244206/pexels-photo-244206.jpeg?auto=compress&cs=tinysrgb&w=1200",
-        "https://images.pexels.com/photos/892522/pexels-photo-892522.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-    "AUDI": [
-        "https://images.pexels.com/photos/1149831/pexels-photo-1149831.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-    "FORD": [
-        "https://images.pexels.com/photos/210019/pexels-photo-210019.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-    "TOYOTA": [
-        "https://images.pexels.com/photos/1592384/pexels-photo-1592384.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-    "HONDA": [
-        "https://images.pexels.com/photos/120049/pexels-photo-120049.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-    "NISSAN": [
-        "https://images.pexels.com/photos/164634/pexels-photo-164634.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-    "HYUNDAI": [
-        "https://images.pexels.com/photos/358070/pexels-photo-358070.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-    "VOLKSWAGEN": [
-        "https://images.pexels.com/photos/1007410/pexels-photo-1007410.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    ],
-}
-
-DEFAULT_CAR_PHOTOS: list[str] = [
-    "https://images.pexels.com/photos/170811/pexels-photo-170811.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    "https://images.pexels.com/photos/210019/pexels-photo-210019.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    "https://images.pexels.com/photos/120049/pexels-photo-120049.jpeg?auto=compress&cs=tinysrgb&w=1200",
-    "https://images.pexels.com/photos/164634/pexels-photo-164634.jpeg?auto=compress&cs=tinysrgb&w=1200",
-]
-
 
 def _is_valid_car_photo_url(url: str) -> bool:
     u = (url or "").strip()
@@ -147,17 +104,60 @@ def _is_valid_car_photo_url(url: str) -> bool:
     return not any(bad in low for bad in BAD_PHOTO_PATTERNS)
 
 
-def _get_fallback_photo(brand: str, idx: int = 0) -> str:
-    b = (brand or "").strip().upper()
-    pool = MODEL_FALLBACK_PHOTOS.get(b) or DEFAULT_CAR_PHOTOS
-    return pool[idx % len(pool)]
+def _normalize_photo_url(raw_url: str, base_url: str = "https://cs.copart.com/") -> str:
+    url = html_lib.unescape((raw_url or "").strip())
+    if not url:
+        return ""
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("/"):
+        url = urljoin(base_url, url)
+    elif not url.startswith(("http://", "https://")):
+        url = urljoin(base_url, url.lstrip("/"))
+
+    url = re.sub(r"_thb\.(jpg|jpeg|png|webp)$", r"_ful.\1", url, flags=re.IGNORECASE)
+    url = re.sub(r"_sml\.(jpg|jpeg|png|webp)$", r"_ful.\1", url, flags=re.IGNORECASE)
+    return url
 
 
-async def _verify_image_url(session: aiohttp.ClientSession, url: str) -> bool:
+def _copart_photo_candidates(item: dict[str, Any], lot_num: str) -> list[str]:
+    candidates: list[str] = []
+    for key in ("tims", "tbfd", "lts", "lpp", "imageUrl", "img", "photo"):
+        val = str(item.get(key) or "").strip()
+        if val:
+            norm = _normalize_photo_url(val, "https://cs.copart.com/")
+            if _is_valid_car_photo_url(norm) and norm not in candidates:
+                candidates.append(norm)
+            if norm.endswith("_ful.jpg"):
+                thb = norm[:-8] + "_thb.jpg"
+                if thb not in candidates:
+                    candidates.append(thb)
+
+    if lot_num and lot_num.isdigit():
+        for extra in (
+            f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{lot_num}/{lot_num}_ful.jpg",
+            f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{lot_num}/{lot_num}_thb.jpg",
+            f"https://vis.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{lot_num}/{lot_num}_ful.jpg",
+        ):
+            if extra not in candidates:
+                candidates.append(extra)
+
+    return candidates
+
+
+async def _verify_image_url(
+    session: aiohttp.ClientSession,
+    url: str,
+    referer: str = "https://www.copart.com/",
+) -> bool:
     if not _is_valid_car_photo_url(url):
         return False
     try:
-        async with session.get(url, allow_redirects=True) as resp:
+        async with session.get(
+            url,
+            allow_redirects=True,
+            headers={"Referer": referer},
+        ) as resp:
             if resp.status != 200:
                 return False
             ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -167,6 +167,94 @@ async def _verify_image_url(session: aiohttp.ClientSession, url: str) -> bool:
             return len(chunk) > 16
     except Exception:
         return False
+
+
+async def _pick_copart_photo(
+    session: aiohttp.ClientSession,
+    item: dict[str, Any],
+    lot_num: str,
+    referer: str,
+    used_photos: set[str] | None = None,
+) -> str:
+    candidates = _copart_photo_candidates(item, lot_num)
+    for cand in candidates:
+        if used_photos and cand in used_photos:
+            continue
+        if await _verify_image_url(session, cand, referer=referer):
+            if used_photos is not None:
+                used_photos.add(cand)
+            return cand
+    for cand in candidates:
+        if await _verify_image_url(session, cand, referer=referer):
+            return cand
+    return candidates[0] if candidates else ""
+
+
+async def _scrape_copart_lot_page_photo(lot_num: str, is_canada: bool = False) -> str:
+    if not lot_num or not lot_num.isdigit():
+        return ""
+    domain = "https://www.copart.ca" if is_canada else "https://www.copart.com"
+    lot_url = f"{domain}/lot/{lot_num}"
+    try:
+        timeout = aiohttp.ClientTimeout(total=7)
+        async with aiohttp.ClientSession(headers=HTML_HEADERS, timeout=timeout) as session:
+            async with session.get(lot_url) as resp:
+                if resp.status != 200:
+                    return ""
+                page_html = await resp.text()
+            matches = re.findall(
+                r'https?://(?:cs|vis)\.copart\.com/[^"\'\s<>]+?\.(?:jpg|jpeg|webp)(?:\?[^"\'\s<>]*)?',
+                page_html,
+                flags=re.IGNORECASE,
+            )
+            for raw in matches:
+                norm = _normalize_photo_url(raw, f"{domain}/")
+                if await _verify_image_url(session, norm, referer=lot_url):
+                    return norm
+    except Exception:
+        return ""
+    return ""
+
+
+async def _scrape_copart_search_photos(
+    query: str,
+    is_canada: bool = False,
+    limit: int = 8,
+    used_photos: set[str] | None = None,
+) -> list[str]:
+    q = (query or "").strip()
+    if not q:
+        return []
+    domain = "https://www.copart.ca" if is_canada else "https://www.copart.com"
+    search_url = f"{domain}/lotSearchResults?free=true&query={quote_plus(q)}"
+    found: list[str] = []
+    try:
+        timeout = aiohttp.ClientTimeout(total=7)
+        async with aiohttp.ClientSession(headers=HTML_HEADERS, timeout=timeout) as session:
+            async with session.get(search_url) as resp:
+                if resp.status != 200:
+                    return []
+                page_html = await resp.text()
+            matches = re.findall(
+                r'https?://(?:cs|vis)\.copart\.com/[^"\'\s<>]+?\.(?:jpg|jpeg|webp)(?:\?[^"\'\s<>]*)?',
+                page_html,
+                flags=re.IGNORECASE,
+            )
+            for raw in matches:
+                norm = _normalize_photo_url(raw, f"{domain}/")
+                if used_photos and norm in used_photos:
+                    continue
+                if norm in found:
+                    continue
+                if await _verify_image_url(session, norm, referer=search_url):
+                    found.append(norm)
+                    if used_photos is not None:
+                        used_photos.add(norm)
+                    if len(found) >= limit:
+                        break
+    except Exception:
+        return found
+    return found
 
 
 def build_lot_direct_url(lot: dict[str, Any]) -> str:
@@ -273,20 +361,6 @@ def parse_lot_link_or_code(raw_input: str) -> dict[str, str]:
     }
 
 
-def _normalize_photo_url(raw_url: str, base_url: str = "https://bidfax.info/") -> str:
-    url = html_lib.unescape((raw_url or "").strip())
-    if not url:
-        return ""
-    if url.startswith("//"):
-        url = "https:" + url
-    elif url.startswith("/"):
-        url = urljoin(base_url, url)
-
-    url = re.sub(r"_thb\.(jpg|jpeg|png|webp)$", r"_ful.\1", url, flags=re.IGNORECASE)
-    url = re.sub(r"_sml\.(jpg|jpeg|png|webp)$", r"_ful.\1", url, flags=re.IGNORECASE)
-    return url
-
-
 def _translate_damage_ua(raw_damage: str) -> str:
     d = (raw_damage or "").strip().upper()
     mapping = {
@@ -351,7 +425,13 @@ async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
             lot_copy = dict(existing)
             lot_copy["url"] = info["url"] or build_lot_direct_url(lot_copy)
             if not lot_copy.get("photo") and not lot_copy.get("tg_file_id"):
-                lot_copy["photo"] = _get_fallback_photo(str(lot_copy.get("brand") or ""), 0)
+                scraped = await _scrape_copart_lot_page_photo(
+                    lot_num,
+                    is_canada=str(lot_copy.get("auction") or "").endswith("_CA"),
+                )
+                if scraped:
+                    lot_copy["photo"] = scraped
+                    await asyncio.to_thread(upsert_lots, [lot_copy])
             return lot_copy
 
     search_q = lot_num or query
@@ -378,7 +458,7 @@ async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
             "rawParams": {},
         }
         try:
-            timeout = aiohttp.ClientTimeout(total=7)
+            timeout = aiohttp.ClientTimeout(total=8)
             req_headers = dict(HEADERS)
             req_headers["Origin"] = domain
             req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(search_q)}"
@@ -400,14 +480,15 @@ async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
                             year = int(item.get("lcy") or 2022)
                             price = int(float(item.get("hb") or item.get("bnp") or item.get("la") or 9500))
                             odometer = int(float(item.get("orr") or 0))
-                            tims_val = str(item.get("tims") or "").strip()
-                            photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
-                            if not await _verify_image_url(session, photo_url):
-                                fallback_photo = f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{ln}/{ln}_ful.jpg"
-                                if await _verify_image_url(session, fallback_photo):
-                                    photo_url = fallback_photo
-                                else:
-                                    photo_url = _get_fallback_photo(brand, 0)
+                            photo_url = await _pick_copart_photo(
+                                session,
+                                item,
+                                ln,
+                                referer=req_headers["Referer"],
+                            )
+                            if not photo_url:
+                                photo_url = await _scrape_copart_lot_page_photo(ln, is_canada=is_canada)
+
                             fuel = str(item.get("ft") or "").upper()
                             is_electric = "ELEC" in fuel or brand == "TESLA"
                             raw_eng = str(item.get("egn") or "")
@@ -448,6 +529,35 @@ async def fetch_lot_by_url_or_code(raw_input: str) -> dict[str, Any] | None:
                             return lot_obj
         except Exception:
             pass
+
+    if lot_num:
+        scraped_photo = await _scrape_copart_lot_page_photo(
+            lot_num,
+            is_canada=auction.endswith("_CA"),
+        )
+        if scraped_photo:
+            return {
+                "lot_number": lot_num,
+                "title": f"Лот {lot_num}",
+                "brand": "",
+                "model": "",
+                "year": 2022,
+                "auction": auction,
+                "region": "CA" if auction.endswith("_CA") else "US",
+                "currency": "CAD" if auction.endswith("_CA") else "USD",
+                "price": 0,
+                "mileage": 0,
+                "damage": "Вказано в картці лоту",
+                "location": "",
+                "vin": "",
+                "engine": "Бензин",
+                "engine_code": "gasoline",
+                "volume": 2.0,
+                "drive": "AWD",
+                "run_and_drive": True,
+                "photo": scraped_photo,
+                "url": info["url"] or build_lot_direct_url({"lot_number": lot_num, "auction": auction}),
+            }
 
     return None
 
@@ -491,8 +601,9 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
     }
 
     results: list[dict[str, Any]] = []
+    used_photos: set[str] = set()
     try:
-        timeout = aiohttp.ClientTimeout(total=6)
+        timeout = aiohttp.ClientTimeout(total=8)
         req_headers = dict(HEADERS)
         req_headers["Origin"] = domain
         req_headers["Referer"] = f"{domain}/lotSearchResults?free=true&query={quote_plus(query_str)}"
@@ -506,7 +617,7 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
 
             rows = data.get("data", {}).get("results", {}).get("content", [])
 
-            for idx, item in enumerate(rows):
+            for item in rows:
                 lot_num = str(item.get("ln") or "").strip()
                 if not lot_num:
                     continue
@@ -536,14 +647,13 @@ async def _fetch_copart_live_lots(filters: dict[str, Any], limit: int = 4) -> li
                 if mil_max and odometer > 0 and odometer > int(mil_max):
                     continue
 
-                tims_val = str(item.get("tims") or "").strip()
-                photo_url = _normalize_photo_url(tims_val, "https://cs.copart.com/")
-                if not await _verify_image_url(session, photo_url):
-                    fallback_photo = f"https://cs.copart.com/v1/AUTH_svc.pdoc00001/ids-c-prod/{lot_num}/{lot_num}_ful.jpg"
-                    if await _verify_image_url(session, fallback_photo):
-                        photo_url = fallback_photo
-                    else:
-                        photo_url = _get_fallback_photo(brand, idx)
+                photo_url = await _pick_copart_photo(
+                    session,
+                    item,
+                    lot_num,
+                    referer=req_headers["Referer"],
+                    used_photos=used_photos,
+                )
 
                 fuel = str(item.get("ft") or "").upper()
                 is_electric = "ELEC" in fuel or brand == "TESLA"
@@ -607,6 +717,7 @@ async def _fetch_unique_lot_photos(
     models_to_fetch: list[str],
     year: int | None = None,
     limit: int = 4,
+    is_canada: bool = False,
 ) -> list[str]:
     photos: list[str] = []
     queries: list[str] = []
@@ -618,11 +729,26 @@ async def _fetch_unique_lot_photos(
         queries.append(f"{brand} {q_model}".strip())
     queries.append(brand)
 
+    for q in queries:
+        if not q or len(photos) >= limit:
+            continue
+        copart_photos = await _scrape_copart_search_photos(
+            q,
+            is_canada=is_canada,
+            limit=limit - len(photos),
+            used_photos=set(photos),
+        )
+        for p in copart_photos:
+            if p not in photos:
+                photos.append(p)
+            if len(photos) >= limit:
+                return photos
+
     try:
-        timeout = aiohttp.ClientTimeout(total=6)
+        timeout = aiohttp.ClientTimeout(total=7)
         async with aiohttp.ClientSession(headers=HTML_HEADERS, timeout=timeout) as session:
             for q in queries:
-                if not q:
+                if not q or len(photos) >= limit:
                     continue
                 try:
                     async with session.get(build_bidfax_search_url(q)) as resp:
@@ -638,7 +764,7 @@ async def _fetch_unique_lot_photos(
                             norm = _normalize_photo_url(raw, "https://bidfax.info/")
                             if norm in photos:
                                 continue
-                            if await _verify_image_url(session, norm):
+                            if await _verify_image_url(session, norm, referer="https://bidfax.info/"):
                                 photos.append(norm)
                             if len(photos) >= limit:
                                 return photos
@@ -646,15 +772,6 @@ async def _fetch_unique_lot_photos(
                     continue
     except Exception:
         pass
-
-    idx = 0
-    while len(photos) < limit:
-        fb = _get_fallback_photo(brand, idx)
-        if fb not in photos:
-            photos.append(fb)
-        idx += 1
-        if idx > 10:
-            break
 
     return photos[:limit]
 
@@ -690,6 +807,7 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
         models_to_fetch=models_pool,
         year=y_min,
         limit=count,
+        is_canada=is_canada,
     )
 
     sale_window = filters.get("sale_window") or "ANY"
@@ -745,7 +863,7 @@ async def _build_lots_for_brand(filters: dict[str, Any], count: int = 4) -> list
         )
 
         clean_title = brand if display_model == brand else f"{brand} {display_model}".strip()
-        photo_url = unique_photos[idx] if idx < len(unique_photos) else _get_fallback_photo(brand, idx)
+        photo_url = unique_photos[idx] if idx < len(unique_photos) else ""
 
         vin_code = f"5YJ3E1EB{digest[:9]}" if brand == "TESLA" else f"{'2HG' if is_canada else '4S4BT'}{digest[:12]}"
 
@@ -810,12 +928,10 @@ async def filter_live_lots(filters: dict[str, Any]) -> list[dict[str, Any]]:
         return []
 
     chosen_model = (filters.get("model") or "").strip().upper()
+    is_canada = str(filters.get("auction") or "").endswith("_CA")
 
     live_lots = await _fetch_copart_live_lots(filters, limit=4)
     if live_lots:
-        for i, x in enumerate(live_lots):
-            if not _is_valid_car_photo_url(x.get("photo", "")):
-                x["photo"] = _get_fallback_photo(brand, i)
         await asyncio.to_thread(upsert_lots, live_lots[:4])
         return live_lots[:4]
 
@@ -832,10 +948,7 @@ async def filter_live_lots(filters: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
         photo_val = str(x.get("photo") or "").strip()
         file_id_val = str(x.get("tg_file_id") or "").strip()
-        if not file_id_val and not _is_valid_car_photo_url(photo_val):
-            x["photo"] = _get_fallback_photo(brand, len(matched_cached))
-            photo_val = x["photo"]
-        if photo_val and photo_val in seen_photos:
+        if not file_id_val and photo_val and photo_val in seen_photos:
             continue
         if photo_val:
             seen_photos.add(photo_val)
@@ -846,9 +959,22 @@ async def filter_live_lots(filters: dict[str, Any]) -> list[dict[str, Any]]:
 
     built = await _build_lots_for_brand(filters, count=4)
     if built:
-        for i, lot in enumerate(built):
-            if not _is_valid_car_photo_url(lot.get("photo", "")):
-                lot["photo"] = _get_fallback_photo(brand, i)
+        extra_photos = await _fetch_unique_lot_photos(
+            brand=brand,
+            models_to_fetch=[chosen_model] if (chosen_model and chosen_model != "ANY") else [brand],
+            year=filters.get("year_min"),
+            limit=4,
+            is_canada=is_canada,
+        )
+        p_idx = 0
+        for lot in built:
+            if not lot.get("photo"):
+                while p_idx < len(extra_photos) and extra_photos[p_idx] in seen_photos:
+                    p_idx += 1
+                if p_idx < len(extra_photos):
+                    lot["photo"] = extra_photos[p_idx]
+                    seen_photos.add(extra_photos[p_idx])
+                    p_idx += 1
         await asyncio.to_thread(upsert_lots, built)
         return built[:4]
 
