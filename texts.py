@@ -90,14 +90,14 @@ def format_rich_lot_card(lot: dict[str, Any], turnkey_usd: int) -> str:
 
 
 def format_calc_breakdown(title: str, calc: dict[str, Any]) -> str:
-    lot_usd = calc.get("lot_price", calc.get("lot_usd", 0))
+    lot_usd = calc.get("lot_price_usd", calc.get("lot_price", calc.get("lot_usd", 0)))
     auction_fee = calc.get("auction_fee", 0)
     delivery_klaipeda = calc.get("delivery_klaipeda", calc.get("delivery", calc.get("shipping", 0)))
     body_surcharge = calc.get("body_surcharge", 0)
     extra_surcharge = calc.get("extra_surcharge", 0)
     mandatory_insurance = calc.get("mandatory_insurance", calc.get("insurance_photo", 0))
     klaipeda_storage = calc.get("klaipeda_storage", 0)
-    expedition = calc.get("expedition", calc.get("broker", 0))
+    expedition = calc.get("expedition", calc.get("broker", calc.get("broker_cert", 0)))
     tow_klaipeda_lviv = calc.get("tow_klaipeda_lviv", 0)
     lviv_kharkiv_delivery = calc.get("lviv_kharkiv_delivery", 0)
     customs_total = calc.get("customs_total", calc.get("customs", 0))
@@ -127,18 +127,22 @@ def format_calc_breakdown(title: str, calc: dict[str, Any]) -> str:
     if klaipeda_storage:
         lines.append(f"• <b>Орієнтовна стоянка в Клайпеді:</b> {_fmt_money(klaipeda_storage)} $")
     if expedition:
-        lines.append(f"• <b>Експедиція:</b> {_fmt_money(expedition)} $")
+        lines.append(f"• <b>Експедиція та супровід:</b> {_fmt_money(expedition)} $")
     if tow_klaipeda_lviv:
         lines.append(f"• <b>Евакуатор Клайпеда — Львів:</b> {_fmt_money(tow_klaipeda_lviv)} $")
     if lviv_kharkiv_delivery:
         lines.append(f"• <b>Доставка авто Львів — Харків:</b> {_fmt_money(lviv_kharkiv_delivery)} $")
-    lines.append(f"• <b>Розмитнення у 2026 році:</b> {_fmt_money(customs_total)} $")
-    lines.append(
-        f"  └ <i>мито {_fmt_money(duty)} $ · акциз {_fmt_money(excise)} $ · ПДВ {_fmt_money(vat)} $</i>"
-    )
-    lines.append(f"• <b>Сертифікація (середня):</b> {_fmt_money(certification)} $")
-    lines.append(f"• <b>Плата до Пенсійного фонду:</b> {_fmt_money(pension_fund)} $")
-    lines.append(f"• <b>Послуги компанії:</b> {_fmt_money(service_fee)} $")
+    if customs_total or duty or excise or vat:
+        lines.append(f"• <b>Розмитнення у 2026 році:</b> {_fmt_money(customs_total or (duty + excise + vat))} $")
+        lines.append(
+            f"  └ <i>мито {_fmt_money(duty)} $ · акциз {_fmt_money(excise)} $ · ПДВ {_fmt_money(vat)} $</i>"
+        )
+    if certification:
+        lines.append(f"• <b>Сертифікація (середня):</b> {_fmt_money(certification)} $")
+    if pension_fund:
+        lines.append(f"• <b>Плата до Пенсійного фонду:</b> {_fmt_money(pension_fund)} $")
+    if service_fee:
+        lines.append(f"• <b>Послуги компанії:</b> {_fmt_money(service_fee)} $")
     lines.extend(
         [
             "",
