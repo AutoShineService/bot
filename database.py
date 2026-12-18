@@ -98,6 +98,20 @@ def count_users() -> int:
     return int(row[0]) if row else 0
 
 
+def get_bot_stats() -> dict[str, int]:
+    with _DB_LOCK:
+        with _connect() as conn:
+            _ensure_tables(conn)
+            users_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            watches_count = conn.execute("SELECT COUNT(*) FROM watches").fetchone()[0]
+            cached_lots_count = conn.execute("SELECT COUNT(*) FROM lot_cache").fetchone()[0]
+    return {
+        "users": int(users_count or 0),
+        "watches": int(watches_count or 0),
+        "cached_lots": int(cached_lots_count or 0),
+    }
+
+
 def add_watch(user_id: int, query_text: str) -> int:
     now = time.time()
     clean_query = (query_text or "").strip()
