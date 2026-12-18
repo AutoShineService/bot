@@ -58,6 +58,86 @@ def init_db() -> None:
             conn.commit()
 
 
+def upsert_user(
+    user_id: int,
+    username: str | None = None,
+    full_name: str | None = None,
+) -> None:
+    now = time.time()
+    clean_username = (username or "").lstrip("@").strip() or None
+    clean_name = (full_name or "").strip() or None
+    with _DB_LOCK:
+        with _connect() as conn:
+            _ensure_tables(conn)
+            conn.execute(
+                """
+                INSERT INTO users (user_id, username, full_name, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = COALESCE(excluded.username, users.username),
+                    full_name = COALESCE(excluded.full_name, users.full_name)
+                """,
+                (int(user_id), clean_username, clean_name, now),
+            )
+            conn.commit()
+
+
+def get_all_user_ids() -> list[int]:
+    with _DB_LOCK:
+        with _connect() as conn:
+            _ensure_tables(conn)
+            rows = conn.execute("SELECT user_id FROM users ORDER BY user_id ASC").fetchall()
+    return [int(row[0]) for row in rows if row and row[0] is not None]
+
+
+def count_users() -> int:
+    with _DB_LOCK:
+        with _connect() as conn:
+            _ensure_tables(conn)
+            row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
+    return int(row[0]) if row else 0
+
+
+def add_watch(user_id: int, query_text: str) -> int:
+    now = time.time()
+    clean_query = (query_text or "").strip()
+    with _DB_LOCK:
+        with _connect() as conn:
+            _ensure_tables(conn)
+            cur = conn.execute(
+                "INSERT INTO watches (user_id, query_text, created_at) VALUES (?, ?, ?)",
+                (int(user_id), clean_query, now),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+
+
+def list_watches(user_id: int) -> list[tuple[int, str]]:
+    with _DB_LOCK:
+        with _connect() as conn:
+            _ensure_tables(conn)
+            rows = conn.execute(
+                "SELECT id, query_text FROM watches WHERE user_id = ? ORDER BY id DESC",
+                (int(user_id),),
+            ).fetchall()
+    return [(int(r[0]), str(r[1])) for r in rows]
+
+
+def remove_watch(watch_id: int, user_id: int | None = None) -> bool:
+    with _DB_LOCK:
+        with _connect() as conn:
+            _ensure_tables(conn)
+            if user_id is None:
+                cur = conn.execute("DELETE FROM watches WHERE id = ?", (int(watch_id),))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM watches WHERE id = ? AND user_id = ?",
+                    (int(watch_id), int(user_id)),
+                )
+            conn.commit()
+            return (cur.rowcount or 0) > 0
+
+
 def get_lot_cache_sync(lot_key: str, ttl_seconds: int = 3600) -> dict[str, Any] | None:
     now = time.time()
     with _DB_LOCK:
