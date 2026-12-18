@@ -10,11 +10,12 @@ from config import DB_PATH
 _DB_LOCK = threading.Lock()
 
 
-def _connect() -> sqlite3.Connection:
+def _get_conn() -> sqlite3.Connection:
     path = Path(DB_PATH)
     if path.parent and str(path.parent) not in ("", "."):
         path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=15.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     return conn
 
@@ -53,7 +54,7 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
 
 def init_db() -> None:
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
             conn.commit()
 
@@ -67,7 +68,7 @@ def upsert_user(
     clean_username = (username or "").lstrip("@").strip() or None
     clean_name = (full_name or "").strip() or None
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
             conn.execute(
                 """
@@ -84,27 +85,27 @@ def upsert_user(
 
 def get_all_user_ids() -> list[int]:
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
             rows = conn.execute("SELECT user_id FROM users ORDER BY user_id ASC").fetchall()
-    return [int(row[0]) for row in rows if row and row[0] is not None]
+    return [int(row["user_id"]) for row in rows if row["user_id"] is not None]
 
 
 def count_users() -> int:
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
-            row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
-    return int(row[0]) if row else 0
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+    return int(row["cnt"]) if row else 0
 
 
 def get_bot_stats() -> dict[str, int]:
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
-            users_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-            watches_count = conn.execute("SELECT COUNT(*) FROM watches").fetchone()[0]
-            cached_lots_count = conn.execute("SELECT COUNT(*) FROM lot_cache").fetchone()[0]
+            users_count = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+            watches_count = conn.execute("SELECT COUNT(*) AS cnt FROM watches").fetchone()["cnt"]
+            cached_lots_count = conn.execute("SELECT COUNT(*) AS cnt FROM lot_cache").fetchone()["cnt"]
     return {
         "users": int(users_count or 0),
         "watches": int(watches_count or 0),
@@ -116,7 +117,7 @@ def add_watch(user_id: int, query_text: str) -> int:
     now = time.time()
     clean_query = (query_text or "").strip()
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
             cur = conn.execute(
                 "INSERT INTO watches (user_id, query_text, created_at) VALUES (?, ?, ?)",
@@ -128,18 +129,18 @@ def add_watch(user_id: int, query_text: str) -> int:
 
 def list_watches(user_id: int) -> list[tuple[int, str]]:
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
             rows = conn.execute(
                 "SELECT id, query_text FROM watches WHERE user_id = ? ORDER BY id DESC",
                 (int(user_id),),
             ).fetchall()
-    return [(int(r[0]), str(r[1])) for r in rows]
+    return [(int(r["id"]), str(r["query_text"])) for r in rows]
 
 
 def remove_watch(watch_id: int, user_id: int | None = None) -> bool:
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
             if user_id is None:
                 cur = conn.execute("DELETE FROM watches WHERE id = ?", (int(watch_id),))
@@ -155,7 +156,7 @@ def remove_watch(watch_id: int, user_id: int | None = None) -> bool:
 def get_lot_cache_sync(lot_key: str, ttl_seconds: int = 3600) -> dict[str, Any] | None:
     now = time.time()
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
             row = conn.execute(
                 "SELECT payload_json, updated_at FROM lot_cache WHERE lot_key = ?",
@@ -163,11 +164,10 @@ def get_lot_cache_sync(lot_key: str, ttl_seconds: int = 3600) -> dict[str, Any] 
             ).fetchone()
     if not row:
         return None
-    payload_json, updated_at = row
-    if now - float(updated_at) > ttl_seconds:
+    if now - float(row["updated_at"]) > ttl_seconds:
         return None
     try:
-        data = json.loads(payload_json)
+        data = json.loads(row["payload_json"])
         return data if isinstance(data, dict) else None
     except Exception:
         return None
@@ -177,7 +177,7 @@ def set_lot_cache_sync(lot_key: str, payload: dict[str, Any]) -> None:
     now = time.time()
     serialized = json.dumps(payload, ensure_ascii=False)
     with _DB_LOCK:
-        with _connect() as conn:
+        with _get_conn() as conn:
             _ensure_tables(conn)
             conn.execute(
                 """
