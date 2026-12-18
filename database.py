@@ -173,6 +173,37 @@ def get_lot_cache_sync(lot_key: str, ttl_seconds: int = 3600) -> dict[str, Any] 
         return None
 
 
+def get_lot_by_number(lot_number: str, ttl_seconds: int = 86400) -> dict[str, Any] | None:
+    clean_lot = str(lot_number or "").strip()
+    if not clean_lot:
+        return None
+
+    now = time.time()
+    with _DB_LOCK:
+        with _get_conn() as conn:
+            _ensure_tables(conn)
+            row = conn.execute(
+                """
+                SELECT payload_json, updated_at
+                FROM lot_cache
+                WHERE lot_key = ? OR lot_key LIKE ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (clean_lot, f"%:{clean_lot}"),
+            ).fetchone()
+
+    if not row:
+        return None
+    if now - float(row["updated_at"]) > ttl_seconds:
+        return None
+    try:
+        data = json.loads(row["payload_json"])
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 def set_lot_cache_sync(lot_key: str, payload: dict[str, Any]) -> None:
     now = time.time()
     serialized = json.dumps(payload, ensure_ascii=False)
