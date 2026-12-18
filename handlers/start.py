@@ -1,7 +1,10 @@
 import asyncio
+import json
+import sqlite3
 from urllib.parse import quote_plus
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -15,7 +18,7 @@ from aiogram.types import (
 )
 
 from config import MANAGER_USERNAME
-from database import add_watch, get_lot_by_number, list_watches, remove_watch, upsert_user
+from database import _DB_LOCK, _get_conn, add_watch, get_lot_by_number, list_watches, remove_watch, upsert_user
 from handlers.search import parser, send_lot_card
 
 router = Router(name="start")
@@ -27,28 +30,143 @@ AUCTION_SITES: list[tuple[str, str, str]] = [
     ("🇨🇦 IAAI Канада", "iaai_ca", "https://ca.iaai.com/search"),
 ]
 
-MODEL_SPECS: dict[str, dict[str, dict[str, list[str]]]] = {
-    "TOYOTA": {
-        "CAMRY": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.5 л", "3.5 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
-        "RAV4": {"fuels": ["Бензин", "Гібрид", "Плагін-гібрид"], "volumes": ["2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
-        "TUNDRA": {"fuels": ["Бензин", "Гібрид"], "volumes": ["3.4 л", "4.6 л", "5.7 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+# Реальные марки и модели с их характерными типами топлива, объёмами, приводом и КПП
+CATALOG: dict[str, dict[str, dict[str, list[str]]]] = {
+    "ACURA": {
+        "ILX": {"fuels": ["Бензин"], "volumes": ["2.4 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "MDX": {"fuels": ["Бензин", "Гібрид"], "volumes": ["3.0 л", "3.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "RDX": {"fuels": ["Бензин"], "volumes": ["2.0 л", "3.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "TLX": {"fuels": ["Бензин"], "volumes": ["2.0 л", "2.4 л", "3.0 л", "3.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "AUDI": {
+        "A3": {"fuels": ["Бензин", "Дизель"], "volumes": ["1.4 л", "1.8 л", "2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "A4": {"fuels": ["Бензин", "Дизель"], "volumes": ["2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "A6": {"fuels": ["Бензин", "Дизель", "Гібрид"], "volumes": ["2.0 л", "3.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "Q3": {"fuels": ["Бензин"], "volumes": ["2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "Q5": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л", "3.0 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "Q7": {"fuels": ["Бензин", "Дизель", "Гібрид"], "volumes": ["2.0 л", "3.0 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "Q8": {"fuels": ["Бензин", "Гібрид"], "volumes": ["3.0 л", "4.0 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "E-TRON": {"fuels": ["Електро"], "volumes": ["EV"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "BMW": {
+        "328I": {"fuels": ["Бензин"], "volumes": ["2.0 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "330I": {"fuels": ["Бензин"], "volumes": ["2.0 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "530I": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "540I": {"fuels": ["Бензин", "Гібрид"], "volumes": ["3.0 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "X1": {"fuels": ["Бензин"], "volumes": ["2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "X3": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л", "3.0 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "X5": {"fuels": ["Бензин", "Дизель", "Гібрид"], "volumes": ["2.0 л", "3.0 л", "4.4 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "X7": {"fuels": ["Бензин", "Гібрид"], "volumes": ["3.0 л", "4.4 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "CHEVROLET": {
+        "BOLT EV": {"fuels": ["Електро"], "volumes": ["EV"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "CAMARO": {"fuels": ["Бензин"], "volumes": ["2.0 л", "3.6 л", "6.2 л"], "drives": ["Задній (RWD)"], "transmissions": ["Автомат", "Механіка"]},
+        "EQUINOX": {"fuels": ["Бензин", "Дизель"], "volumes": ["1.5 л", "1.6 л", "2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "MALIBU": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.5 л", "1.8 л", "2.0 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "TAHOE": {"fuels": ["Бензин", "Дизель"], "volumes": ["3.0 л", "5.3 л", "6.2 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "TRAVERSE": {"fuels": ["Бензин"], "volumes": ["2.5 л", "3.6 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "FORD": {
+        "EDGE": {"fuels": ["Бензин"], "volumes": ["2.0 л", "2.7 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "ESCAPE": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.5 л", "2.0 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "EXPLORER": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.3 л", "3.0 л", "3.3 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "F-150": {"fuels": ["Бензин", "Гібрид", "Дизель"], "volumes": ["2.7 л", "3.0 л", "3.5 л", "5.0 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "FUSION": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.5 л", "2.0 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "MUSTANG": {"fuels": ["Бензин", "Електро"], "volumes": ["2.3 л", "5.0 л", "EV"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат", "Механіка"]},
+    },
+    "HONDA": {
+        "ACCORD": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.5 л", "2.0 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "CIVIC": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.5 л", "2.0 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат", "Механіка"]},
+        "CR-V": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.5 л", "2.0 л", "2.4 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "HR-V": {"fuels": ["Бензин"], "volumes": ["1.8 л", "2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "PILOT": {"fuels": ["Бензин"], "volumes": ["3.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "HYUNDAI": {
+        "ELANTRA": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.6 л", "2.0 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "KONA": {"fuels": ["Бензин", "Електро"], "volumes": ["1.6 л", "2.0 л", "EV"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "SANTA FE": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.6 л", "2.0 л", "2.4 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "SONATA": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.6 л", "2.0 л", "2.4 л", "2.5 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "TUCSON": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.6 л", "2.0 л", "2.4 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "JEEP": {
+        "CHEROKEE": {"fuels": ["Бензин"], "volumes": ["2.0 л", "2.4 л", "3.2 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "COMPASS": {"fuels": ["Бензин"], "volumes": ["2.0 л", "2.4 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "GRAND CHEROKEE": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л", "3.6 л", "5.7 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "WRANGLER": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л", "3.6 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат", "Механіка"]},
+    },
+    "KIA": {
+        "FORTE": {"fuels": ["Бензин"], "volumes": ["1.6 л", "2.0 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "K5": {"fuels": ["Бензин"], "volumes": ["1.6 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "OPTIMA": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.6 л", "2.0 л", "2.4 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "SORENTO": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.6 л", "2.4 л", "2.5 л", "3.3 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "SPORTAGE": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.6 л", "2.0 л", "2.4 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
     },
     "LEXUS": {
+        "CT": {"fuels": ["Гібрид"], "volumes": ["1.8 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
         "ES": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.5 л", "3.5 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "GX": {"fuels": ["Бензин"], "volumes": ["4.6 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "GX 550": {"fuels": ["Бензин", "Гібрид"], "volumes": ["3.4 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "NX": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л", "2.4 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "RX": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л", "2.4 л", "3.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
         "RX 350": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.4 л", "3.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
-        "GX 550": {"fuels": ["Бензин"], "volumes": ["3.4 л", "4.6 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "MAZDA": {
+        "CX-30": {"fuels": ["Бензин"], "volumes": ["2.0 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "CX-5": {"fuels": ["Бензин", "Дизель"], "volumes": ["2.0 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "CX-9": {"fuels": ["Бензин"], "volumes": ["2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "MAZDA3": {"fuels": ["Бензин"], "volumes": ["2.0 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат", "Механіка"]},
+        "MAZDA6": {"fuels": ["Бензин"], "volumes": ["2.5 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+    },
+    "MERCEDES-BENZ": {
+        "C 300": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "E 350": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л", "3.5 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "GLA 250": {"fuels": ["Бензин"], "volumes": ["2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "GLC 300": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "GLE 350": {"fuels": ["Бензин", "Дизель", "Гібрид"], "volumes": ["2.0 л", "3.0 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "NISSAN": {
+        "ALTIMA": {"fuels": ["Бензин"], "volumes": ["2.0 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "KICKS": {"fuels": ["Бензин"], "volumes": ["1.6 л", "2.0 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "PATHFINDER": {"fuels": ["Бензин"], "volumes": ["3.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "ROGUE": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.5 л", "2.0 л", "2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "SENTRA": {"fuels": ["Бензин"], "volumes": ["1.8 л", "2.0 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
     },
     "SUBARU": {
-        "WRX": {"fuels": ["Бензин"], "volumes": ["2.4 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Механіка", "Автомат"]},
+        "CROSSTREK": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л", "2.5 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
         "FORESTER": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.5 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "OUTBACK": {"fuels": ["Бензин"], "volumes": ["2.4 л", "2.5 л", "3.6 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "WRX": {"fuels": ["Бензин"], "volumes": ["2.0 л", "2.4 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Механіка", "Автомат"]},
     },
-}
-
-DEFAULT_SPECS = {
-    "fuels": ["Бензин", "Гібрид", "Дизель", "Електро"],
-    "volumes": ["1.5 л", "2.0 л", "2.5 л", "3.0 л", "3.5 л"],
-    "drives": ["Передній (FWD)", "Задній (RWD)", "Повний (AWD/4WD)"],
-    "transmissions": ["Автомат", "Механіка"],
+    "TESLA": {
+        "MODEL 3": {"fuels": ["Електро"], "volumes": ["EV"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "MODEL S": {"fuels": ["Електро"], "volumes": ["EV"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "MODEL X": {"fuels": ["Електро"], "volumes": ["EV"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "MODEL Y": {"fuels": ["Електро"], "volumes": ["EV"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "TOYOTA": {
+        "C-HR": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.8 л", "2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "CAMRY": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.5 л", "3.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "COROLLA": {"fuels": ["Бензин", "Гібрид"], "volumes": ["1.8 л", "2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "HIGHLANDER": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.4 л", "2.5 л", "3.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "PRIUS": {"fuels": ["Гібрид"], "volumes": ["1.8 л", "2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "RAV4": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.5 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "TACOMA": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.4 л", "2.7 л", "3.5 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат", "Механіка"]},
+        "TUNDRA": {"fuels": ["Бензин", "Гібрид"], "volumes": ["3.4 л", "4.6 л", "5.7 л"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "VOLKSWAGEN": {
+        "ATLAS": {"fuels": ["Бензин"], "volumes": ["2.0 л", "3.6 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "GOLF": {"fuels": ["Бензин"], "volumes": ["1.4 л", "1.8 л", "2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат", "Механіка"]},
+        "ID.4": {"fuels": ["Електро"], "volumes": ["EV"], "drives": ["Задній (RWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "JETTA": {"fuels": ["Бензин"], "volumes": ["1.4 л", "1.5 л", "2.0 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат", "Механіка"]},
+        "PASSAT": {"fuels": ["Бензин", "Дизель"], "volumes": ["1.8 л", "2.0 л", "2.5 л", "3.6 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
+        "TIGUAN": {"fuels": ["Бензин"], "volumes": ["2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
+    "VOLVO": {
+        "S60": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "XC40": {"fuels": ["Бензин", "Електро"], "volumes": ["2.0 л", "EV"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "XC60": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л"], "drives": ["Передній (FWD)", "Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+        "XC90": {"fuels": ["Бензин", "Гібрид"], "volumes": ["2.0 л"], "drives": ["Повний (AWD/4WD)"], "transmissions": ["Автомат"]},
+    },
 }
 
 YEARS_LIST = ["2016+", "2017+", "2018+", "2019+", "2020+", "2021+", "2022+", "2023+", "2024+", "2025+"]
@@ -76,6 +194,46 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def _db_catalog_overlay() -> dict[str, dict[str, dict[str, list[str]]]]:
+    """Подтягивает марки/модели из закэшированных лотов в SQLite, если они там есть."""
+    overlay: dict[str, dict[str, dict[str, list[str]]]] = {}
+    try:
+        with _DB_LOCK:
+            with _get_conn() as conn:
+                rows = conn.execute("SELECT payload_json FROM lot_cache LIMIT 500").fetchall()
+    except sqlite3.Error:
+        return overlay
+
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"])
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        title = str(payload.get("title") or "").upper()
+        parts = [p for p in title.replace("-", " ").split() if p.isalpha() and len(p) >= 2]
+        if len(parts) < 2:
+            continue
+        make = parts[0]
+        model = parts[1]
+        if make in CATALOG and model not in CATALOG[make]:
+            overlay.setdefault(make, {})[model] = {
+                "fuels": ["Бензин", "Гібрид", "Електро"],
+                "volumes": ["2.0 л", "2.5 л", "3.0 л"],
+                "drives": ["Передній (FWD)", "Задній (RWD)", "Повний (AWD/4WD)"],
+                "transmissions": ["Автомат", "Механіка"],
+            }
+    return overlay
+
+
+def _merged_catalog() -> dict[str, dict[str, dict[str, list[str]]]]:
+    merged = {k: dict(v) for k, v in CATALOG.items()}
+    for make, models in _db_catalog_overlay().items():
+        merged.setdefault(make, {}).update(models)
+    return merged
+
+
 def _manager_share_url(text: str) -> str:
     return f"https://t.me/share/url?url={quote_plus(f'https://t.me/{MANAGER_USERNAME}')}&text={quote_plus(text)}"
 
@@ -87,28 +245,42 @@ def _chunk(items: list[tuple[str, str]], cols: int) -> list[list[InlineKeyboardB
     ]
 
 
-async def _replace_step(message: Message, text: str, markup: InlineKeyboardMarkup) -> None:
+async def _edit_step(message: Message, text: str, markup: InlineKeyboardMarkup) -> None:
     try:
-        await message.delete()
+        await message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        await message.answer(text, reply_markup=markup)
     except Exception:
-        pass
-    await message.answer(text, reply_markup=markup)
+        await message.answer(text, reply_markup=markup)
 
 
 def _site_kb() -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text=label, callback_data=f"wiz:site:{key}")] for label, key, _ in AUCTION_SITES]
-    rows.append([InlineKeyboardButton(text="🕒 Попередні пошуки", callback_data="wiz:history")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    by_key = {key: (label, f"wiz:site:{key}") for label, key, _ in AUCTION_SITES}
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=by_key["copart_us"][0], callback_data=by_key["copart_us"][1]),
+                InlineKeyboardButton(text=by_key["iaai_us"][0], callback_data=by_key["iaai_us"][1]),
+            ],
+            [
+                InlineKeyboardButton(text=by_key["copart_ca"][0], callback_data=by_key["copart_ca"][1]),
+                InlineKeyboardButton(text=by_key["iaai_ca"][0], callback_data=by_key["iaai_ca"][1]),
+            ],
+            [InlineKeyboardButton(text="🕒 Попередні пошуки", callback_data="wiz:history")],
+        ]
+    )
 
 
 def _makes_kb() -> InlineKeyboardMarkup:
-    makes = sorted(MODEL_SPECS.keys()) + ["AUDI", "BMW", "FORD", "HONDA", "HYUNDAI", "KIA", "MAZDA", "TESLA"]
-    return InlineKeyboardMarkup(inline_keyboard=_chunk([(m, f"wiz:make:{m}") for m in dict.fromkeys(makes)], 3))
+    makes = sorted(_merged_catalog().keys())
+    return InlineKeyboardMarkup(inline_keyboard=_chunk([(m, f"wiz:make:{m}") for m in makes], 3))
 
 
 def _models_kb(make: str) -> InlineKeyboardMarkup:
-    models = list(MODEL_SPECS.get(make.upper(), {}).keys()) or ["Базова", "SUV", "Седан"]
-    rows = _chunk([(m, f"wiz:model:{m}") for m in models], 3)
+    models = sorted(_merged_catalog().get(make.upper(), {}).keys())
+    rows = _chunk([(m, f"wiz:model:{m}") for m in models], 3) if models else []
     rows.append([InlineKeyboardButton(text="Будь-яка", callback_data="wiz:model:ANY")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -120,7 +292,8 @@ def _years_kb() -> InlineKeyboardMarkup:
 
 
 def _get_specs(make: str, model: str) -> dict[str, list[str]]:
-    make_map = MODEL_SPECS.get(make.upper(), {})
+    catalog = _merged_catalog()
+    make_map = catalog.get(make.upper(), {})
     if model in make_map:
         return make_map[model]
     if make_map:
@@ -130,7 +303,12 @@ def _get_specs(make: str, model: str) -> dict[str, list[str]]:
             "drives": sorted({d for m in make_map.values() for d in m["drives"]}),
             "transmissions": sorted({t for m in make_map.values() for t in m["transmissions"]}),
         }
-    return DEFAULT_SPECS
+    return {
+        "fuels": ["Бензин", "Гібрид", "Дизель", "Електро"],
+        "volumes": ["1.5 л", "2.0 л", "2.5 л", "3.0 л", "3.5 л"],
+        "drives": ["Передній (FWD)", "Задній (RWD)", "Повний (AWD/4WD)"],
+        "transmissions": ["Автомат", "Механіка"],
+    }
 
 
 @router.message(CommandStart())
@@ -146,7 +324,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 async def btn_search_car(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
-        "<b>Крок 1/8.</b> Оберіть майданчик (США зверху, Канада знизу):",
+        "<b>Крок 1/8.</b> Оберіть майданчик (Америка зверху, Канада знизу):",
         reply_markup=_site_kb(),
     )
 
@@ -159,7 +337,7 @@ async def cb_wiz_history(callback: CallbackQuery) -> None:
         return
     watches = await asyncio.to_thread(list_watches, user.id)
     if not watches:
-        await callback.message.answer("Історія пошуків поки порожня.")
+        await _edit_step(callback.message, "Історія пошуків поки порожня.", _site_kb())
         return
     lines = ["<b>🕒 Попередні пошуки:</b>"] + [f"• <code>#{wid}</code>: {q}" for wid, q in watches[:10]]
     await callback.message.answer("\n".join(lines))
@@ -172,7 +350,15 @@ async def cb_wiz_site(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(WizardStates.waiting_make_text)
     await callback.answer()
     if callback.message:
-        await _replace_step(callback.message, "<b>Крок 2/8.</b> Яка марка?", _makes_kb())
+        await _edit_step(callback.message, "<b>Крок 2/8.</b> Яка марка? Оберіть або введіть текстом.", _makes_kb())
+
+
+@router.message(WizardStates.waiting_make_text)
+async def msg_wiz_make(message: Message, state: FSMContext) -> None:
+    make = (message.text or "").strip().upper()
+    await state.update_data(make=make)
+    await state.set_state(WizardStates.waiting_model_text)
+    await message.answer(f"<b>Крок 3/8.</b> Модель для <b>{make}</b>:", reply_markup=_models_kb(make))
 
 
 @router.callback_query(F.data.startswith("wiz:make:"))
@@ -182,7 +368,15 @@ async def cb_wiz_make(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(WizardStates.waiting_model_text)
     await callback.answer()
     if callback.message:
-        await _replace_step(callback.message, f"<b>Крок 3/8.</b> Модель для <b>{make}</b>:", _models_kb(make))
+        await _edit_step(callback.message, f"<b>Крок 3/8.</b> Модель для <b>{make}</b>:", _models_kb(make))
+
+
+@router.message(WizardStates.waiting_model_text)
+async def msg_wiz_model(message: Message, state: FSMContext) -> None:
+    model = (message.text or "").strip().upper()
+    await state.update_data(model=model)
+    await state.set_state(WizardStates.waiting_year_text)
+    await message.answer("<b>Крок 4/8.</b> Роки випуску:", reply_markup=_years_kb())
 
 
 @router.callback_query(F.data.startswith("wiz:model:"))
@@ -192,7 +386,7 @@ async def cb_wiz_model(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(WizardStates.waiting_year_text)
     await callback.answer()
     if callback.message:
-        await _replace_step(callback.message, "<b>Крок 4/8.</b> Роки випуску:", _years_kb())
+        await _edit_step(callback.message, "<b>Крок 4/8.</b> Роки випуску:", _years_kb())
 
 
 @router.callback_query(F.data.startswith("wiz:year:"))
@@ -205,7 +399,7 @@ async def cb_wiz_year(callback: CallbackQuery, state: FSMContext) -> None:
     rows = _chunk([(f, f"wiz:fuel:{f}") for f in specs["fuels"]], 3)
     rows.append([InlineKeyboardButton(text="Будь-яке", callback_data="wiz:fuel:ANY")])
     if callback.message:
-        await _replace_step(callback.message, "<b>Крок 5/8.</b> Яке паливо?", InlineKeyboardMarkup(inline_keyboard=rows))
+        await _edit_step(callback.message, "<b>Крок 5/8.</b> Яке паливо?", InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("wiz:fuel:"))
@@ -217,7 +411,7 @@ async def cb_wiz_fuel(callback: CallbackQuery, state: FSMContext) -> None:
     rows = _chunk([(v, f"wiz:vol:{v}") for v in specs["volumes"]], 3)
     rows.append([InlineKeyboardButton(text="Будь-який", callback_data="wiz:vol:ANY")])
     if callback.message:
-        await _replace_step(callback.message, "<b>Крок 6/8.</b> Об'єм двигуна:", InlineKeyboardMarkup(inline_keyboard=rows))
+        await _edit_step(callback.message, "<b>Крок 6/8.</b> Об'єм двигуна:", InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("wiz:vol:"))
@@ -229,7 +423,7 @@ async def cb_wiz_vol(callback: CallbackQuery, state: FSMContext) -> None:
     rows = _chunk([(d, f"wiz:drive:{d}") for d in specs["drives"]], 2)
     rows.append([InlineKeyboardButton(text="Будь-який", callback_data="wiz:drive:ANY")])
     if callback.message:
-        await _replace_step(callback.message, "<b>Крок 7/8.</b> Привід:", InlineKeyboardMarkup(inline_keyboard=rows))
+        await _edit_step(callback.message, "<b>Крок 7/8.</b> Привід:", InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("wiz:drive:"))
@@ -241,7 +435,7 @@ async def cb_wiz_drive(callback: CallbackQuery, state: FSMContext) -> None:
     rows = _chunk([(t, f"wiz:trans:{t}") for t in specs["transmissions"]], 2)
     rows.append([InlineKeyboardButton(text="Будь-яка", callback_data="wiz:trans:ANY")])
     if callback.message:
-        await _replace_step(callback.message, "<b>Крок 8/8.</b> Коробка передач:", InlineKeyboardMarkup(inline_keyboard=rows))
+        await _edit_step(callback.message, "<b>Крок 8/8.</b> Коробка передач:", InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("wiz:trans:"))
@@ -252,7 +446,7 @@ async def cb_wiz_trans(callback: CallbackQuery, state: FSMContext) -> None:
     rows = _chunk([(m, f"wiz:mile:{m}") for m in MILEAGE_LIST], 3)
     rows.append([InlineKeyboardButton(text="Будь-який", callback_data="wiz:mile:ANY")])
     if callback.message:
-        await _replace_step(callback.message, "Пробіг до скількох миль?", InlineKeyboardMarkup(inline_keyboard=rows))
+        await _edit_step(callback.message, "Пробіг до скількох миль?", InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("wiz:mile:"))
@@ -262,7 +456,7 @@ async def cb_wiz_mile(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     rows = _chunk([(label, f"wiz:day:{code}") for label, code in AUCTION_DAYS], 3)
     if callback.message:
-        await _replace_step(callback.message, "На який день аукціон?", InlineKeyboardMarkup(inline_keyboard=rows))
+        await _edit_step(callback.message, "На який день аукціон?", InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 @router.callback_query(F.data.startswith("wiz:day:"))
@@ -273,24 +467,36 @@ async def cb_wiz_day(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Будь-яка", callback_data="wiz:bn:ANY")]])
     if callback.message:
-        await _replace_step(callback.message, "Ціна Buy Now до скількох USD (число або «Будь-яка»)?", kb)
+        await _edit_step(callback.message, "Ціна Buy Now до скількох USD (число або «Будь-яка»)?", kb)
 
 
 @router.callback_query(F.data == "wiz:bn:ANY")
 async def cb_wiz_bn_any(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     if callback.message:
-        await _finalize_search(callback.message, callback.from_user.id if callback.from_user else None, state, "ANY")
+        await _finalize_search(
+            callback.message,
+            callback.from_user.id if callback.from_user else None,
+            state,
+            "ANY",
+            edit=True,
+        )
 
 
 @router.message(WizardStates.waiting_buy_now_price)
 async def msg_wiz_bn_price(message: Message, state: FSMContext) -> None:
     raw = (message.text or "").strip().replace("$", "")
     bn = raw if raw.isdigit() else "ANY"
-    await _finalize_search(message, message.from_user.id if message.from_user else None, state, bn)
+    await _finalize_search(message, message.from_user.id if message.from_user else None, state, bn, edit=False)
 
 
-async def _finalize_search(message: Message, user_id: int | None, state: FSMContext, buy_now_max: str) -> None:
+async def _finalize_search(
+    message: Message,
+    user_id: int | None,
+    state: FSMContext,
+    buy_now_max: str,
+    edit: bool,
+) -> None:
     data = await state.get_data()
     await state.clear()
 
@@ -300,7 +506,12 @@ async def _finalize_search(message: Message, user_id: int | None, state: FSMCont
 
     make = data.get("make", "ANY")
     model = data.get("model", "ANY")
-    summary = f"{site_label} | {make} {model} | {data.get('year', 'ANY')} | day:{data.get('auction_day', 'ANY')} | bn:{buy_now_max}"
+    summary = (
+        f"{site_label} | {make} {model} | {data.get('year', 'ANY')} | "
+        f"{data.get('fuel', 'ANY')} | {data.get('volume', 'ANY')} | "
+        f"{data.get('drive', 'ANY')} | {data.get('transmission', 'ANY')} | "
+        f"mile:{data.get('mileage', 'ANY')} | day:{data.get('auction_day', 'ANY')} | bn:{buy_now_max}"
+    )
     if user_id:
         await asyncio.to_thread(add_watch, user_id, summary)
 
@@ -314,18 +525,26 @@ async def _finalize_search(message: Message, user_id: int | None, state: FSMCont
             [InlineKeyboardButton(text="🔄 Новий пошук", callback_data="wiz:restart")],
         ]
     )
-    await message.answer(
+    text = (
         "🤝 Хочете перевірити одне з цих авто або підібрати ще варіанти?\n"
-        f"Фільтри: <code>{summary}</code>",
-        reply_markup=kb,
+        f"Фільтри: <code>{summary}</code>"
     )
+    if edit:
+        await _edit_step(message, text, kb)
+    else:
+        await message.answer(text, reply_markup=kb)
 
 
 @router.callback_query(F.data == "wiz:restart")
 async def cb_wiz_restart(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
+    await state.clear()
     if callback.message:
-        await btn_search_car(callback.message, state)
+        await _edit_step(
+            callback.message,
+            "<b>Крок 1/8.</b> Оберіть майданчик (Америка зверху, Канада знизу):",
+            _site_kb(),
+        )
 
 
 @router.message(F.text == "🔍 Перевірка VIN / Лоту")
@@ -379,7 +598,7 @@ async def btn_manager(message: Message) -> None:
 
 @router.message(F.text == "🧮 Калькулятор розмитнення")
 async def btn_calculator(message: Message) -> None:
-    await message.answer("Розрахунок будується за тарифами з <code>mad-dev.pp.ua/calculator</code> (габарити, страховка $75, доплати). Надішліть <code>/lot &lt;номер&gt;</code>.")
+    await message.answer("Розрахунок будується за тарифами з <code>mad-dev.pp.ua/calculator</code>. Надішліть <code>/lot &lt;номер&gt;</code>.")
 
 
 @router.message(F.text == "⭐ Обране")
