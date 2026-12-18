@@ -17,20 +17,20 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from config import MANAGER_USERNAME
 from database import _DB_LOCK, _get_conn, add_watch, get_lot_by_number, list_watches, remove_watch, upsert_user
 from handlers.search import parser, send_lot_card
 
 router = Router(name="start")
 
+MANAGER_TG = "AutoShine_service"
+
 AUCTION_SITES: list[tuple[str, str, str]] = [
-    ("🇺🇸 Copart США", "copart_us", "https://www.copart.com/ru/"),
-    ("🇺🇸 IAAI США", "iaai_us", "https://www.iaai.com/ru-ru"),
-    ("🇨🇦 Copart Канада", "copart_ca", "https://www.copart.ca/"),
-    ("🇨🇦 IAAI Канада", "iaai_ca", "https://ca.iaai.com/search"),
+    ("🇺🇸 Copart США", "copart_us", "https://www.copart.com/lotSearchResults/?free=true&query="),
+    ("🇺🇸 IAAI США", "iaai_us", "https://www.iaai.com/Search?q="),
+    ("🇨🇦 Copart Канада", "copart_ca", "https://www.copart.ca/lotSearchResults/?free=true&query="),
+    ("🇨🇦 IAAI Канада", "iaai_ca", "https://ca.iaai.com/Search?q="),
 ]
 
-# Реальные марки и модели с их характерными типами топлива, объёмами, приводом и КПП
 CATALOG: dict[str, dict[str, dict[str, list[str]]]] = {
     "ACURA": {
         "ILX": {"fuels": ["Бензин"], "volumes": ["2.4 л"], "drives": ["Передній (FWD)"], "transmissions": ["Автомат"]},
@@ -194,8 +194,69 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def manager_direct_url(text: str) -> str:
+    return f"https://t.me/{MANAGER_TG}?text={quote_plus(text)}"
+
+
+def _ensure_favorites_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS favorites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            lot_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, lot_key)
+        )
+        """
+    )
+
+
+def _save_favorite_sync(user_id: int, lot_key: str, title: str, payload: dict) -> None:
+    with _DB_LOCK:
+        with _get_conn() as conn:
+            _ensure_favorites_table(conn)
+            conn.execute(
+                """
+                INSERT INTO favorites (user_id, lot_key, title, payload_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, lot_key) DO UPDATE SET
+                    title = excluded.title,
+                    payload_json = excluded.payload_json
+                """,
+                (user_id, lot_key, title, json.dumps(payload, ensure_ascii=False)),
+            )
+
+
+def _list_favorites_sync(user_id: int) -> list[tuple[int, str, str, dict]]:
+    with _DB_LOCK:
+        with _get_conn() as conn:
+            _ensure_favorites_table(conn)
+            rows = conn.execute(
+                "SELECT id, lot_key, title, payload_json FROM favorites WHERE user_id = ? ORDER BY id DESC LIMIT 20",
+                (user_id,),
+            ).fetchall()
+    result: list[tuple[int, str, str, dict]] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"])
+        except Exception:
+            payload = {}
+        result.append((row["id"], row["lot_key"], row["title"], payload if isinstance(payload, dict) else {}))
+    return result
+
+
+def _remove_favorite_sync(fav_id: int, user_id: int) -> bool:
+    with _DB_LOCK:
+        with _get_conn() as conn:
+            _ensure_favorites_table(conn)
+            cur = conn.execute("DELETE FROM favorites WHERE id = ? AND user_id = ?", (fav_id, user_id))
+            return cur.rowcount > 0
+
+
 def _db_catalog_overlay() -> dict[str, dict[str, dict[str, list[str]]]]:
-    """Подтягивает марки/модели из закэшированных лотов в SQLite, если они там есть."""
     overlay: dict[str, dict[str, dict[str, list[str]]]] = {}
     try:
         with _DB_LOCK:
@@ -215,8 +276,7 @@ def _db_catalog_overlay() -> dict[str, dict[str, dict[str, list[str]]]]:
         parts = [p for p in title.replace("-", " ").split() if p.isalpha() and len(p) >= 2]
         if len(parts) < 2:
             continue
-        make = parts[0]
-        model = parts[1]
+        make, model = parts[0], parts[1]
         if make in CATALOG and model not in CATALOG[make]:
             overlay.setdefault(make, {})[model] = {
                 "fuels": ["Бензин", "Гібрид", "Електро"],
@@ -232,10 +292,6 @@ def _merged_catalog() -> dict[str, dict[str, dict[str, list[str]]]]:
     for make, models in _db_catalog_overlay().items():
         merged.setdefault(make, {}).update(models)
     return merged
-
-
-def _manager_share_url(text: str) -> str:
-    return f"https://t.me/share/url?url={quote_plus(f'https://t.me/{MANAGER_USERNAME}')}&text={quote_plus(text)}"
 
 
 def _chunk(items: list[tuple[str, str]], cols: int) -> list[list[InlineKeyboardButton]]:
@@ -309,6 +365,68 @@ def _get_specs(make: str, model: str) -> dict[str, list[str]]:
         "drives": ["Передній (FWD)", "Задній (RWD)", "Повний (AWD/4WD)"],
         "transmissions": ["Автомат", "Механіка"],
     }
+
+
+def _build_filtered_search_url(site_key: str, make: str, model: str, year: str) -> str:
+    site_map = {key: base for _, key, base in AUCTION_SITES}
+    base = site_map.get(site_key, "https://www.copart.com/lotSearchResults/?free=true&query=")
+    parts = [
+        p
+        for p in (
+            "" if make == "ANY" else make,
+            "" if model == "ANY" else model,
+            "" if year == "ANY" else year.rstrip("+"),
+        )
+        if p
+    ]
+    return f"{base}{quote_plus(' '.join(parts) if parts else 'auto')}"
+
+
+def _estimate_turnkey_usd(data: dict, buy_now_max: str) -> int | None:
+    if not buy_now_max.isdigit():
+        return None
+    lot_price = int(buy_now_max)
+    # Базовая оценка по тарифам калькулятора (доставка + брокер + сертификация + ориентир сборов)
+    make = (data.get("make") or "").upper()
+    fuel = data.get("fuel") or ""
+    dim_addon = 100 if make in {"LEXUS", "TOYOTA", "BMW", "MERCEDES-BENZ", "AUDI"} else 0
+    if fuel == "Електро":
+        return int(lot_price * 1.15 + 1650 + dim_addon)
+    return int(lot_price * 1.38 + 2100 + dim_addon)
+
+
+async def _send_cached_matches(message: Message, site_key: str, make: str, model: str, year: str) -> int:
+    """Отправляет карточки с фото и данными из lot_cache, если они совпадают с запросом."""
+    needle = f"{'' if make == 'ANY' else make} {'' if model == 'ANY' else model}".strip().upper()
+    if not needle:
+        return 0
+    try:
+        with _DB_LOCK:
+            with _get_conn() as conn:
+                rows = conn.execute("SELECT payload_json FROM lot_cache LIMIT 200").fetchall()
+    except sqlite3.Error:
+        return 0
+
+    sent = 0
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"])
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        title = str(payload.get("title") or "").upper()
+        if needle not in title:
+            continue
+        if year and year != "ANY":
+            yr = year.rstrip("+")
+            if yr.isdigit() and yr not in title:
+                continue
+        await send_lot_card(message, payload)
+        sent += 1
+        if sent >= 3:
+            break
+    return sent
 
 
 @router.message(CommandStart())
@@ -474,13 +592,7 @@ async def cb_wiz_day(callback: CallbackQuery, state: FSMContext) -> None:
 async def cb_wiz_bn_any(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     if callback.message:
-        await _finalize_search(
-            callback.message,
-            callback.from_user.id if callback.from_user else None,
-            state,
-            "ANY",
-            edit=True,
-        )
+        await _finalize_search(callback.message, callback.from_user.id if callback.from_user else None, state, "ANY", edit=True)
 
 
 @router.message(WizardStates.waiting_buy_now_price)
@@ -490,43 +602,43 @@ async def msg_wiz_bn_price(message: Message, state: FSMContext) -> None:
     await _finalize_search(message, message.from_user.id if message.from_user else None, state, bn, edit=False)
 
 
-async def _finalize_search(
-    message: Message,
-    user_id: int | None,
-    state: FSMContext,
-    buy_now_max: str,
-    edit: bool,
-) -> None:
+async def _finalize_search(message: Message, user_id: int | None, state: FSMContext, buy_now_max: str, edit: bool) -> None:
     data = await state.get_data()
     await state.clear()
 
     site_key = data.get("site", "copart_us")
-    site_map = {k: (label, url) for label, k, url in AUCTION_SITES}
-    site_label, site_url = site_map.get(site_key, ("🇺🇸 Copart США", "https://www.copart.com/ru/"))
-
+    site_label = next((label for label, k, _ in AUCTION_SITES if k == site_key), "🇺🇸 Copart США")
     make = data.get("make", "ANY")
     model = data.get("model", "ANY")
+    year = data.get("year", "ANY")
+
     summary = (
-        f"{site_label} | {make} {model} | {data.get('year', 'ANY')} | "
-        f"{data.get('fuel', 'ANY')} | {data.get('volume', 'ANY')} | "
-        f"{data.get('drive', 'ANY')} | {data.get('transmission', 'ANY')} | "
+        f"{site_label} | {make} {model} | {year} | {data.get('fuel', 'ANY')} | "
+        f"{data.get('volume', 'ANY')} | {data.get('drive', 'ANY')} | {data.get('transmission', 'ANY')} | "
         f"mile:{data.get('mileage', 'ANY')} | day:{data.get('auction_day', 'ANY')} | bn:{buy_now_max}"
     )
     if user_id:
         await asyncio.to_thread(add_watch, user_id, summary)
 
-    lead_text = f"Вітаю! Заявка з бота AutoShineImport: {make} {model} ({site_label})."
+    sent_cached = await _send_cached_matches(message, site_key, make, model, year)
+    est = _estimate_turnkey_usd(data, buy_now_max)
+    est_line = f"\n🇺🇦 Орієнтовно «під ключ» (за лімітом): <b>~{est} $</b>" if est else ""
+
+    search_url = _build_filtered_search_url(site_key, make, model, year)
     bidfax_url = f"https://en.bidfax.info/?search={quote_plus(f'{make} {model}'.strip())}"
+    lead_text = f"Вітаю! Заявка з бота AutoShineImport: {make} {model} ({site_label}, фільтри: {summary})."
+
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"🌐 Всі лоти на {site_label} ↗", url=site_url)],
+            [InlineKeyboardButton(text=f"🌐 Всі лоти на {site_label} ↗", url=search_url)],
             [InlineKeyboardButton(text="📊 Історія цін на Bidfax ↗", url=bidfax_url)],
-            [InlineKeyboardButton(text="📝 Залишити заявку менеджеру ↗", url=_manager_share_url(lead_text))],
+            [InlineKeyboardButton(text="⭐ Зберегти запит в обране", callback_data="fav:save_filter")],
+            [InlineKeyboardButton(text="📝 Залишити заявку менеджеру ↗", url=manager_direct_url(lead_text))],
             [InlineKeyboardButton(text="🔄 Новий пошук", callback_data="wiz:restart")],
         ]
     )
     text = (
-        "🤝 Хочете перевірити одне з цих авто або підібрати ще варіанти?\n"
+        f"🤝 Знайдено в кеші: <b>{sent_cached}</b> картки.{est_line}\n"
         f"Фільтри: <code>{summary}</code>"
     )
     if edit:
@@ -540,11 +652,44 @@ async def cb_wiz_restart(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     await state.clear()
     if callback.message:
-        await _edit_step(
-            callback.message,
-            "<b>Крок 1/8.</b> Оберіть майданчик (Америка зверху, Канада знизу):",
-            _site_kb(),
-        )
+        await _edit_step(callback.message, "<b>Крок 1/8.</b> Оберіть майданчик (Америка зверху, Канада знизу):", _site_kb())
+
+
+@router.callback_query(F.data.startswith("fav:add:"))
+async def cb_fav_add(callback: CallbackQuery) -> None:
+    user = callback.from_user
+    if not user or not callback.message:
+        await callback.answer()
+        return
+    lot_key = callback.data.split(":", 2)[2]
+    lot = await asyncio.to_thread(get_lot_by_number, lot_key) or {"lot_number": lot_key, "title": f"Лот {lot_key}"}
+    title = str(lot.get("title") or f"Лот {lot_key}")
+    await asyncio.to_thread(_save_favorite_sync, user.id, lot_key, title, lot)
+    await callback.answer("Додано в обране ⭐", show_alert=False)
+
+
+@router.callback_query(F.data == "fav:save_filter")
+async def cb_fav_save_filter(callback: CallbackQuery) -> None:
+    user = callback.from_user
+    if not user or not callback.message:
+        await callback.answer()
+        return
+    text = callback.message.text or "Фільтр пошуку"
+    key = f"filter:{callback.message.message_id}"
+    await asyncio.to_thread(_save_favorite_sync, user.id, key, text[:120], {"summary": text})
+    await callback.answer("Збережено в обране ⭐", show_alert=False)
+
+
+@router.callback_query(F.data.startswith("fav:del:"))
+async def cb_fav_del(callback: CallbackQuery) -> None:
+    user = callback.from_user
+    await callback.answer()
+    if not user or not callback.message:
+        return
+    raw_id = callback.data.split(":", 2)[2]
+    if raw_id.isdigit():
+        await asyncio.to_thread(_remove_favorite_sync, int(raw_id), user.id)
+        await _edit_step(callback.message, "Видалено з обраного.", InlineKeyboardMarkup(inline_keyboard=[]))
 
 
 @router.message(F.text == "🔍 Перевірка VIN / Лоту")
@@ -571,9 +716,10 @@ async def process_lot_or_vin(message: Message, state: FSMContext) -> None:
         lead_text = f"Вітаю! Цікавить лот {lot_id} (Copart)."
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🌐 Copart США", url=f"https://www.copart.com/ru/lot/{lot_id}")],
+                [InlineKeyboardButton(text="🌐 Copart США", url=f"https://www.copart.com/lot/{lot_id}")],
                 [InlineKeyboardButton(text="📊 Bidfax", url=f"https://en.bidfax.info/?search={lot_id}")],
-                [InlineKeyboardButton(text="📝 Написати менеджеру", url=_manager_share_url(lead_text))],
+                [InlineKeyboardButton(text="⭐ В обране", callback_data=f"fav:add:{lot_id}")],
+                [InlineKeyboardButton(text="✍️ Написати менеджеру", url=manager_direct_url(lead_text))],
             ]
         )
         await message.answer(f"Лот <code>{lot_id}</code> не вдалося завантажити напряму. Відкрийте за посиланням:", reply_markup=kb)
@@ -583,7 +729,7 @@ async def process_lot_or_vin(message: Message, state: FSMContext) -> None:
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📊 Bidfax по VIN", url=f"https://en.bidfax.info/?search={vin}")],
-            [InlineKeyboardButton(text="📝 Написати менеджеру", url=_manager_share_url(lead_text))],
+            [InlineKeyboardButton(text="✍️ Написати менеджеру", url=manager_direct_url(lead_text))],
         ]
     )
     await message.answer(f"VIN <code>{vin}</code>:", reply_markup=kb)
@@ -591,8 +737,8 @@ async def process_lot_or_vin(message: Message, state: FSMContext) -> None:
 
 @router.message(F.text == "👨‍💼 Зв'язатися з менеджером")
 async def btn_manager(message: Message) -> None:
-    text = "Добрий день, пишу з бота AutoShineImport. Підкажіть, будь ласка, по підбору авто / VIN / лоту."
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✍️ Написати менеджеру", url=_manager_share_url(text))]])
+    text = "Добрий день, пишу з бота AutoShineImport. Потрібно перевірити модель / VIN / лот та розрахувати авто."
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✍️ Написати менеджеру", url=manager_direct_url(text))]])
     await message.answer(f"<code>{text}</code>", reply_markup=kb)
 
 
@@ -606,16 +752,18 @@ async def btn_favorites(message: Message) -> None:
     user = message.from_user
     if not user:
         return
-    watches = await asyncio.to_thread(list_watches, user.id)
-    if not watches:
+    favs = await asyncio.to_thread(_list_favorites_sync, user.id)
+    if not favs:
         await message.answer("Список обраного порожній.")
         return
-    lines = ["<b>⭐ Ваші підписки / обране:</b>"]
-    for wid, q in watches[:15]:
-        cached = await asyncio.to_thread(get_lot_by_number, q)
-        extra = f" — {cached.get('title')}" if cached and cached.get("title") else ""
-        lines.append(f"• <code>#{wid}</code>: {q}{extra}")
-    await message.answer("\n".join(lines))
+    for fav_id, lot_key, title, payload in favs[:10]:
+        if payload.get("lot_number"):
+            await send_lot_card(message, payload)
+        else:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="🗑 Видалити", callback_data=f"fav:del:{fav_id}")]]
+            )
+            await message.answer(f"⭐ <code>{lot_key}</code> — <b>{title}</b>", reply_markup=kb)
 
 
 @router.message(F.text == "🔥 Гарячі лоти дня")
