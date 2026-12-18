@@ -7,25 +7,26 @@ from urllib.parse import urlparse
 
 import httpx
 
-from database import Database
+from config import HTTP_TIMEOUT, LOT_CACHE_TTL, PHOTO_CACHE_TTL
+from database import get_lot_cache_sync, set_lot_cache_sync
 
 
 class LotParserService:
     def __init__(
         self,
-        db: Database | None = None,
-        lot_ttl: int = 3600,
-        photo_ttl: int = 86400,
+        lot_ttl: int = LOT_CACHE_TTL,
+        photo_ttl: int = PHOTO_CACHE_TTL,
+        timeout: float = HTTP_TIMEOUT,
         max_photo_cache: int = 300,
     ) -> None:
-        self.db = db
         self.lot_ttl = lot_ttl
         self.photo_ttl = photo_ttl
+        self.timeout = timeout
         self.max_photo_cache = max_photo_cache
         self._mem_lot_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._photo_cache: dict[str, tuple[float, bytes, str]] = {}
 
-    def _headers_for_url(self, url: str, is_json: bool = False) -> dict[str, str]:
+    def _headers(self, url: str, is_json: bool = False) -> dict[str, str]:
         host = (urlparse(url).netloc or "").lower()
         referer = "https://www.copart.ca/" if "copart.ca" in host else "https://www.copart.com/"
         return {
@@ -42,7 +43,7 @@ class LotParserService:
             "Accept-Language": "en-US,en;q=0.9",
         }
 
-    def _prune_photo_cache(self) -> None:
+    def _prune_photos(self) -> None:
         if len(self._photo_cache) <= self.max_photo_cache:
             return
         oldest = sorted(self._photo_cache.items(), key=lambda x: x[1][0])
@@ -50,32 +51,31 @@ class LotParserService:
             self._photo_cache.pop(key, None)
 
     @staticmethod
-    def extract_lot_number(query_or_url: str) -> tuple[str, str]:
-        text = (query_or_url or "").strip()
-        domain = "copart.ca" if "copart.ca" in text.lower() else "copart.com"
-        m = (
-            re.search(r"/lot/(\d+)", text)
-            or re.search(r"/VehicleDetail/(\d+)", text, re.I)
-            or re.search(r"\b(\d{7,10})\b", text)
+    def extract_lot_number(text: str) -> tuple[str, str]:
+        raw = (text or "").strip()
+        domain = "copart.ca" if "copart.ca" in raw.lower() else "copart.com"
+        match = (
+            re.search(r"/lot/(\d+)", raw)
+            or re.search(r"/VehicleDetail/(\d+)", raw, re.I)
+            or re.search(r"\b(\d{7,10})\b", raw)
         )
-        return (m.group(1) if m else ""), domain
+        return (match.group(1) if match else ""), domain
 
     async def get_lot_cached(self, lot_key: str) -> dict[str, Any] | None:
         now = time.monotonic()
         mem = self._mem_lot_cache.get(lot_key)
         if mem and now - mem[0] < self.lot_ttl:
             return dict(mem[1])
-        if self.db is not None:
-            db_data = await self.db.get_lot_cache(lot_key, ttl_seconds=self.lot_ttl)
-            if db_data:
-                self._mem_lot_cache[lot_key] = (now, dict(db_data))
-                return db_data
+
+        db_data = await asyncio.to_thread(get_lot_cache_sync, lot_key, self.lot_ttl)
+        if db_data:
+            self._mem_lot_cache[lot_key] = (now, dict(db_data))
+            return dict(db_data)
         return None
 
     async def set_lot_cached(self, lot_key: str, data: dict[str, Any]) -> None:
         self._mem_lot_cache[lot_key] = (time.monotonic(), dict(data))
-        if self.db is not None:
-            await self.db.set_lot_cache(lot_key, data)
+        await asyncio.to_thread(set_lot_cache_sync, lot_key, data)
 
     async def fetch_copart_lot(self, lot_id: str, domain: str = "copart.com") -> dict[str, Any] | None:
         if not lot_id:
@@ -89,8 +89,8 @@ class LotParserService:
         lot_url = f"https://www.{domain}/lot/{lot_id}"
 
         try:
-            async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
-                resp = await client.get(api_url, headers=self._headers_for_url(api_url, is_json=True))
+            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+                resp = await client.get(api_url, headers=self._headers(api_url, is_json=True))
                 if resp.status_code != 200:
                     return None
                 payload = resp.json()
@@ -159,15 +159,15 @@ class LotParserService:
             if cached and now - cached[0] < self.photo_ttl:
                 return cached[1], cached[2]
 
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=min(self.timeout, 5.5), follow_redirects=True) as client:
             for url in candidates[:5]:
                 try:
-                    resp = await client.get(url, headers=self._headers_for_url(url, is_json=False))
+                    resp = await client.get(url, headers=self._headers(url, is_json=False))
                     ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
                     if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 1024:
                         key = hashlib.sha256(url.encode("utf-8")).hexdigest()
                         self._photo_cache[key] = (now, resp.content, ctype)
-                        self._prune_photo_cache()
+                        self._prune_photos()
                         return resp.content, ctype
                 except asyncio.TimeoutError:
                     continue
