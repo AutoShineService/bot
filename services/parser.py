@@ -5,7 +5,7 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
-import httpx
+import aiohttp
 
 from config import HTTP_TIMEOUT, LOT_CACHE_TTL, PHOTO_CACHE_TTL
 from database import get_lot_cache_sync, set_lot_cache_sync
@@ -88,16 +88,17 @@ class LotParserService:
         api_url = f"https://www.{domain}/public/data/lotdetails/solr/{lot_id}"
         lot_url = f"https://www.{domain}/lot/{lot_id}"
 
+        timeout = aiohttp.ClientTimeout(total=self.timeout)
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
-                resp = await client.get(api_url, headers=self._headers(api_url, is_json=True))
-                if resp.status_code != 200:
-                    return None
-                payload = resp.json()
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(api_url, headers=self._headers(api_url, is_json=True)) as resp:
+                    if resp.status != 200:
+                        return None
+                    payload = await resp.json(content_type=None)
         except Exception:
             return None
 
-        data = (payload.get("data") or {}).get("lotDetails")
+        data = (payload.get("data") or {}).get("lotDetails") if isinstance(payload, dict) else None
         if not isinstance(data, dict) or not data:
             return None
 
@@ -159,16 +160,18 @@ class LotParserService:
             if cached and now - cached[0] < self.photo_ttl:
                 return cached[1], cached[2]
 
-        async with httpx.AsyncClient(timeout=min(self.timeout, 5.5), follow_redirects=True) as client:
+        timeout = aiohttp.ClientTimeout(total=min(self.timeout, 5.5))
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             for url in candidates[:5]:
                 try:
-                    resp = await client.get(url, headers=self._headers(url, is_json=False))
-                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                    if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 1024:
-                        key = hashlib.sha256(url.encode("utf-8")).hexdigest()
-                        self._photo_cache[key] = (now, resp.content, ctype)
-                        self._prune_photos()
-                        return resp.content, ctype
+                    async with session.get(url, headers=self._headers(url, is_json=False)) as resp:
+                        body = await resp.read()
+                        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                        if resp.status == 200 and ctype.startswith("image/") and len(body) > 1024:
+                            key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+                            self._photo_cache[key] = (now, body, ctype)
+                            self._prune_photos()
+                            return body, ctype
                 except asyncio.TimeoutError:
                     continue
                 except Exception:
