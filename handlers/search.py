@@ -3,30 +3,34 @@ from typing import Any
 
 from aiogram import F, Router
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
-from database import Database
 from services.parser import LotParserService
 
 router = Router(name="search")
-
-_db = Database("bot_cache.sqlite3")
-_parser = LotParserService(db=_db)
+parser = LotParserService()
 
 
 def _lot_keyboard(lot: dict[str, Any]) -> InlineKeyboardMarkup:
     lot_num = str(lot.get("lot_number") or "")
     url = str(lot.get("url") or (f"https://www.copart.com/lot/{lot_num}" if lot_num else "https://www.copart.com"))
-    rows = [
-        [
-            InlineKeyboardButton(text="🧮 Розрахувати", callback_data=f"calc_lot:{lot_num}"),
-            InlineKeyboardButton(text="Copart ↗", url=url),
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🧮 Розрахувати", callback_data=f"calc_lot:{lot_num}"),
+                InlineKeyboardButton(text="Copart ↗", url=url),
+            ]
         ]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    )
 
 
-def _format_lot_caption(lot: dict[str, Any]) -> str:
+def _format_caption(lot: dict[str, Any]) -> str:
     title = lot.get("title") or f"Лот #{lot.get('lot_number', '—')}"
     buy_now = lot.get("buy_now") or 0
     bid = lot.get("bid") or 0
@@ -57,7 +61,7 @@ async def send_lot_card(
     lot: dict[str, Any],
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
-    caption = _format_lot_caption(lot)
+    caption = _format_caption(lot)
     kb = reply_markup or _lot_keyboard(lot)
 
     photo_urls = list(lot.get("images") or [])
@@ -67,7 +71,7 @@ async def send_lot_card(
     photo = None
     if photo_urls:
         try:
-            photo = await asyncio.wait_for(_parser.fetch_photo_bytes(photo_urls), timeout=7.0)
+            photo = await asyncio.wait_for(parser.fetch_photo_bytes(photo_urls), timeout=7.5)
         except Exception:
             photo = None
 
@@ -76,36 +80,26 @@ async def send_lot_card(
         ext = "png" if "png" in ctype else ("webp" if "webp" in ctype else "jpg")
         file = BufferedInputFile(content, filename=f"lot_{lot.get('lot_number', 'car')}.{ext}")
         try:
-            await message.answer_photo(
-                photo=file,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=kb,
-            )
+            await message.answer_photo(photo=file, caption=caption, reply_markup=kb)
             return
         except Exception:
             pass
 
-    await message.answer(
-        caption,
-        parse_mode="HTML",
-        reply_markup=kb,
-        disable_web_page_preview=False,
-    )
+    await message.answer(caption, reply_markup=kb, disable_web_page_preview=False)
 
 
 @router.message(Command("lot"))
 async def cmd_lot(message: Message) -> None:
     parts = (message.text or "").split(maxsplit=1)
     query = parts[1].strip() if len(parts) > 1 else ""
-    lot_id, domain = _parser.extract_lot_number(query)
+    lot_id, domain = parser.extract_lot_number(query)
     if not lot_id:
-        await message.answer("Надішліть номер лоту або посилання Copart, наприклад: <code>/lot 80964546</code>", parse_mode="HTML")
+        await message.answer("Надішліть номер лоту або посилання Copart, наприклад: <code>/lot 80964546</code>")
         return
 
     status_msg = await message.answer("🔎 Шукаю лот та фото...")
     try:
-        lot = await asyncio.wait_for(_parser.fetch_copart_lot(lot_id, domain=domain), timeout=8.0)
+        lot = await asyncio.wait_for(parser.fetch_copart_lot(lot_id, domain=domain), timeout=8.0)
     except Exception:
         lot = None
 
@@ -123,7 +117,6 @@ async def cmd_lot(message: Message) -> None:
         await message.answer(
             f"Аукціон не віддав дані лоту <code>{lot_id}</code> (можливо, лот знято або обмежено IP).\n"
             f"Відкрийте картку напряму за кнопкою нижче.",
-            parse_mode="HTML",
             reply_markup=_lot_keyboard(fallback_lot),
         )
         return
@@ -134,12 +127,10 @@ async def cmd_lot(message: Message) -> None:
 @router.callback_query(F.data.startswith("calc_lot:"))
 async def cb_calc_lot(callback: CallbackQuery) -> None:
     lot_id = callback.data.split(":", 1)[1].strip()
-    cached = await _parser.get_lot_cached(f"copart:copart.com:{lot_id}")
+    cached = await parser.get_lot_cached(f"copart:copart.com:{lot_id}")
     await callback.answer()
     if callback.message:
         price_ref = (cached or {}).get("buy_now") or (cached or {}).get("bid") or 0
         await callback.message.answer(
-            f"Лот <code>{lot_id}</code> — базова сума для розрахунку: <b>{price_ref} $</b>.\n"
-            f"Відкрийте калькулятор або передайте ставку менеджеру.",
-            parse_mode="HTML",
+            f"Лот <code>{lot_id}</code> — базова сума для розрахунку: <b>{price_ref} $</b>."
         )
