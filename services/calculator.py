@@ -1,31 +1,44 @@
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote_plus
 
 from config import CAD_TO_USD
 
 
-def build_bidfax_car_search_url(lot: dict[str, Any]) -> str:
-    year = str(lot.get("year") or "").strip()
-    brand = str(lot.get("brand") or "").strip().upper()
-    model = str(lot.get("model") or "").strip().upper()
-    if brand == "NISSAN" and model == "T33":
-        model = "ROGUE"
-    if model == "ANY":
-        model = ""
-    q = " ".join(p for p in (year, brand, model) if p).strip()
-    return f"https://bidfax.info/?s={quote_plus(q)}" if q else "https://bidfax.info/"
+def build_bidfax_url(lot: dict[str, Any]) -> str:
+    """Посилання на пошук у Bidfax: за номером лоту, а якщо його немає — за назвою авто."""
+    query = str(lot.get("lot_number") or "").strip()
+    if not query:
+        query = " ".join(
+            str(p) for p in (lot.get("year") or "", lot.get("make") or "", lot.get("model") or "") if p
+        ).strip() or str(lot.get("title") or "").strip()
+    if not query:
+        return "https://en.bidfax.info/"
+    return f"https://en.bidfax.info/?search={quote_plus(query)}"
+
+
+def lot_price(lot: dict[str, Any]) -> int:
+    """Ціна лоту у валюті аукціону (поточна ставка, а якщо її немає — Buy Now)."""
+    for key in ("price", "bid", "buy_now"):
+        try:
+            value = int(lot.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            return value
+    return 0
 
 
 def calculate_ukraine_turnkey(
     lot_price: int,
     year: int,
     engine_type: str = "gasoline",
-    volume_l: float = 2.0,
+    volume_l: float | None = 2.0,
     region: str = "US",
     currency: str = "USD",
 ) -> dict[str, int]:
-    rate = CAD_TO_USD if currency.upper() == "CAD" else 1.0
-    price_usd = int(round(lot_price * rate)) if currency.upper() == "CAD" else int(lot_price)
+    is_cad = currency.upper() == "CAD"
+    price_usd = int(round(lot_price * CAD_TO_USD)) if is_cad else int(lot_price)
 
     auction_fee = max(450, int(round(price_usd * 0.08 + 350)))
     shipping = 1650 if region.upper() == "US" else 1950
@@ -36,10 +49,11 @@ def calculate_ukraine_turnkey(
         excise = max(100, int(round(price_usd * 0.01)))
         vat = 0
     else:
+        volume = float(volume_l or 2.0)
         duty = int(round(price_usd * 0.10))
-        age = max(1, min(15, 2026 - int(year)))
-        base_rate = 50.0 if volume_l <= 3.0 else 100.0
-        excise = int(round(base_rate * float(volume_l) * age))
+        age = max(1, min(15, datetime.now().year - int(year or datetime.now().year - 5)))
+        base_rate = 50.0 if volume <= 3.0 else 100.0
+        excise = int(round(base_rate * volume * age))
         vat = int(round((price_usd + auction_fee + duty + excise) * 0.20))
 
     customs_total = duty + excise + vat
@@ -57,24 +71,26 @@ def calculate_ukraine_turnkey(
     }
 
 
-def estimate_turnkey_usd(lot: dict[str, Any]) -> int:
-    calc = calculate_ukraine_turnkey(
-        lot_price=int(lot.get("price") or 8000),
-        year=int(lot.get("year") or 2021),
-        engine_type=str(
-            lot.get("engine_code")
-            or ("electric" if str(lot.get("brand") or "").upper() == "TESLA" else "gasoline")
-        ),
-        volume_l=float(lot.get("volume") or 2.0),
+def calculate_for_lot(lot: dict[str, Any]) -> dict[str, int] | None:
+    """Повний розрахунок для лоту. None — якщо ціна невідома (ставок ще немає)."""
+    price = lot_price(lot)
+    if price <= 0:
+        return None
+    is_electric = lot.get("fuel") == "electric"
+    try:
+        year = int(lot.get("year") or 0)
+    except (TypeError, ValueError):
+        year = 0
+    return calculate_ukraine_turnkey(
+        lot_price=price,
+        year=year or datetime.now().year - 5,
+        engine_type="electric" if is_electric else "gasoline",
+        volume_l=lot.get("volume") or 2.0,
         region=str(lot.get("region") or "US"),
         currency=str(lot.get("currency") or "USD"),
     )
-    return int(calc["total"])
 
 
-def estimate_bidfax_avg_sold(lot: dict[str, Any]) -> tuple[int, int, str]:
-    base = int(lot.get("price") or 10000)
-    low_p = max(1500, int(round(base * 0.88)))
-    high_p = max(low_p + 1000, int(round(base * 1.24)))
-    url = build_bidfax_car_search_url(lot)
-    return low_p, high_p, url
+def estimate_turnkey_usd(lot: dict[str, Any]) -> int | None:
+    calc = calculate_for_lot(lot)
+    return int(calc["total"]) if calc else None
