@@ -1,19 +1,262 @@
 import asyncio
 import hashlib
-import json
+import logging
 import re
+import statistics
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
-from bs4 import BeautifulSoup
 import httpx
+from bs4 import BeautifulSoup
 
-from config import HTTP_TIMEOUT, LOT_CACHE_TTL, PHOTO_CACHE_TTL
-from database import get_lot_cache_sync, set_lot_cache_sync
+from config import (
+    AUCTION_SITES,
+    CAD_TO_USD,
+    HTTP_TIMEOUT,
+    LOT_CACHE_TTL,
+    MAX_LOTS,
+    PHOTO_CACHE_TTL,
+    SEARCH_TIMEOUT,
+)
+from database import get_cached_lots, get_lot_cache_sync, set_lot_cache_many, set_lot_cache_sync
+
+logger = logging.getLogger(__name__)
 
 VIN_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b", re.I)
+BIDFAX_PRICE_RE = re.compile(
+    r"(?:final\s*bid|фінальна\s*ставка|финальная\s*ставка)\D{0,40}?\$\s*([\d,]{3,})",
+    re.I,
+)
 
+# Об'єм двигуна: кнопка -> (від, до) літрів
+VOLUME_BUCKETS: dict[str, tuple[float, float]] = {
+    "15": (0.0, 1.75),
+    "20": (1.75, 2.25),
+    "25": (2.25, 2.95),
+    "30": (2.95, 99.0),
+}
+
+EV_KEYWORDS = ("BOLT EV", "ID.4", "ID4", "MACH-E", "LEAF", "IONIQ 5", "IONIQ 6", "EQB", "EQE", "EQS")
+
+
+# ============================================================ нормалізація даних
+
+def _to_int(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    cleaned = re.sub(r"[^\d.]", "", str(value))
+    try:
+        return int(float(cleaned)) if cleaned else 0
+    except ValueError:
+        return 0
+
+
+def _to_ts(value: Any) -> int | None:
+    """Копарт віддає дату торгів у мілісекундах — зберігаємо в секундах."""
+    n = _to_int(value)
+    if n <= 0:
+        return None
+    return n // 1000 if n > 10**11 else n
+
+
+def _valid_vin(vin: Any) -> bool:
+    s = str(vin or "").strip()
+    return len(s) == 17 and "*" not in s
+
+
+def normalize_fuel(ft: str, engine: str, title: str, make: str) -> str:
+    """Завжди повертає значення: бензин за замовчуванням, щоб лоти не випадали з фільтра."""
+    blob = f"{ft} {engine} {title}".upper()
+    if "HYBRID" in blob:
+        return "hybrid"
+    if "ELECTRIC" in blob or make == "TESLA" or any(k in blob for k in EV_KEYWORDS):
+        return "electric"
+    if "DIESEL" in blob:
+        return "diesel"
+    return "gasoline"
+
+
+def normalize_drive(raw: str) -> str:
+    s = (raw or "").upper()
+    if not s:
+        return ""
+    if any(k in s for k in ("ALL", "AWD", "4X4", "4WD", "FOUR")):
+        return "AWD"
+    if "FRONT" in s or "FWD" in s:
+        return "FWD"
+    if "REAR" in s or "RWD" in s:
+        return "RWD"
+    return ""
+
+
+def normalize_transmission(raw: str, fuel: str) -> str:
+    s = (raw or "").upper()
+    if "MANUAL" in s:
+        return "MT"
+    if s or fuel == "electric":
+        return "AT"
+    return ""
+
+
+def parse_volume(*texts: str) -> float | None:
+    for text in texts:
+        m = re.search(r"(\d{1,2}\.\d)\s*L?", (text or "").upper())
+        if m:
+            value = float(m.group(1))
+            if 0.5 <= value <= 9.0:
+                return value
+    return None
+
+
+def _full_photo(url: str) -> str:
+    if isinstance(url, str) and url.startswith("http"):
+        return url.replace("_thb.jpg", "_ful.jpg").replace("_hrs.jpg", "_ful.jpg")
+    return ""
+
+
+def normalize_copart_item(it: dict[str, Any], site_key: str) -> dict[str, Any] | None:
+    site = AUCTION_SITES[site_key]
+    lot_no = str(it.get("ln") or "").strip()
+    if not lot_no:
+        return None
+
+    year = _to_int(it.get("lcy"))
+    make = str(it.get("mkn") or "").strip().upper()
+    model = str(it.get("lm") or "").strip().upper()
+    trim = str(it.get("ltrim") or "").strip().upper()
+    fallback_title = str(it.get("ld") or "").strip().upper()
+    title = " ".join(str(x) for x in (year or "", make, model, trim) if x).strip() or fallback_title or f"Лот {lot_no}"
+
+    engine_raw = str(it.get("egn") or "").strip()
+    fuel = normalize_fuel(str(it.get("ft") or ""), engine_raw, title, make)
+    volume = None if fuel == "electric" else parse_volume(engine_raw, trim)
+
+    bid = _to_int(it.get("hb"))
+    buy_now = _to_int(it.get("bnp"))
+    cond = str(it.get("lcd") or it.get("lcc") or "").upper()
+    run_and_drive = ("RUN" in cond) or ("DRIVE" in cond)
+
+    image = _full_photo(str(it.get("tims") or ""))
+    currency = str(it.get("cuc") or site["currency"]).upper()
+    currency = "CAD" if currency == "CAD" else "USD"
+
+    return {
+        "lot_number": lot_no,
+        "title": title,
+        "year": year,
+        "make": make,
+        "model": model,
+        "auction": site["label"],
+        "site_key": site_key,
+        "region": site["region"],
+        "currency": currency,
+        "bid": bid,
+        "buy_now": buy_now,
+        "price": bid or buy_now,
+        "mileage_mi": _to_int(it.get("orr")),
+        "fuel": fuel,
+        "volume": volume,
+        "drive": normalize_drive(str(it.get("drv") or "")),
+        "transmission": normalize_transmission(str(it.get("tmtp") or ""), fuel),
+        "damage": str(it.get("dd") or "").strip(),
+        "condition": cond,
+        "run_and_drive": run_and_drive,
+        "location": str(it.get("yn") or "").strip(),
+        "vin": str(it.get("fv") or "").strip().upper() if _valid_vin(it.get("fv")) else "",
+        "sale_ts": _to_ts(it.get("ad")),
+        "url": f"https://{site['domain']}/lot/{lot_no}",
+        "image_url": image,
+        "images": [image] if image else [],
+        "enriched": False,
+    }
+
+
+# ============================================================ фільтри
+
+def parse_min_year(value: Any) -> int | None:
+    m = re.search(r"(19|20)\d{2}", str(value or ""))
+    return int(m.group(0)) if m else None
+
+
+def _price_ref_usd(lot: dict[str, Any]) -> int:
+    positives = [v for v in (_to_int(lot.get("bid")), _to_int(lot.get("buy_now"))) if v > 0]
+    if not positives:
+        return 0
+    value = min(positives)
+    return int(value * CAD_TO_USD) if lot.get("currency") == "CAD" else value
+
+
+def lot_matches(lot: dict[str, Any], f: dict[str, Any]) -> bool:
+    """Перевірка лоту фільтрами майстра. Невідомі дані НЕ виключають лот."""
+    title = str(lot.get("title") or "").upper()
+
+    make = str(f.get("make") or "ANY").upper()
+    if make != "ANY" and make not in title and make not in str(lot.get("make") or ""):
+        return False
+
+    model = str(f.get("model") or "ANY").upper()
+    if model != "ANY" and model not in title:
+        return False
+
+    min_year = parse_min_year(f.get("year")) if str(f.get("year") or "ANY") != "ANY" else None
+    year = _to_int(lot.get("year"))
+    if min_year and year and year < min_year:
+        return False
+
+    fuel_f = f.get("fuel") or "ANY"
+    fuel = lot.get("fuel") or ""
+    if fuel_f == "ev" and fuel and fuel != "electric":
+        return False
+    if fuel_f == "gas" and fuel and fuel not in ("gasoline", "hybrid"):
+        return False
+
+    vol_f = f.get("volume") or "ANY"
+    if vol_f in VOLUME_BUCKETS:
+        if fuel == "electric":
+            return False
+        volume = lot.get("volume")
+        if volume:
+            low, high = VOLUME_BUCKETS[vol_f]
+            if not (low <= float(volume) < high):
+                return False
+
+    drive_f = f.get("drive") or "ANY"
+    if drive_f != "ANY" and lot.get("drive") and lot["drive"] != drive_f:
+        return False
+
+    trans_f = f.get("transmission") or "ANY"
+    if trans_f != "ANY" and lot.get("transmission") and lot["transmission"] != trans_f:
+        return False
+
+    mile_f = str(f.get("mileage") or "ANY")
+    miles = _to_int(lot.get("mileage_mi"))
+    if mile_f.isdigit() and miles > 0 and miles > int(mile_f):
+        return False
+
+    day_f = f.get("auction_day") or "ANY"
+    ts = lot.get("sale_ts")
+    if day_f != "ANY" and ts:
+        delta_h = (float(ts) - time.time()) / 3600.0
+        if day_f == "today" and not (-12 <= delta_h <= 24):
+            return False
+        if day_f == "tomorrow" and not (24 < delta_h <= 48):
+            return False
+        if day_f == "3days" and not (-12 <= delta_h <= 72):
+            return False
+
+    budget_f = str(f.get("budget") or "ANY")
+    if budget_f.isdigit():
+        price = _price_ref_usd(lot)
+        if price > 0 and price > int(budget_f):
+            return False
+
+    return True
+
+
+# ============================================================ сервіс
 
 class LotParserService:
     def __init__(
@@ -21,19 +264,29 @@ class LotParserService:
         lot_ttl: int = LOT_CACHE_TTL,
         photo_ttl: int = PHOTO_CACHE_TTL,
         timeout: float = HTTP_TIMEOUT,
+        search_timeout: float = SEARCH_TIMEOUT,
         max_photo_cache: int = 300,
     ) -> None:
         self.lot_ttl = lot_ttl
         self.photo_ttl = photo_ttl
         self.timeout = timeout
+        self.search_timeout = search_timeout
         self.max_photo_cache = max_photo_cache
-        self._mem_lot_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._photo_cache: dict[str, tuple[float, bytes, str]] = {}
+        self._bidfax_cache: dict[str, tuple[float, str]] = {}
+        self._sem: asyncio.Semaphore | None = None
 
-    def _headers(self, url: str, is_json: bool = False) -> dict[str, str]:
+    # ------------------------------------------------ допоміжне
+
+    def _get_sem(self) -> asyncio.Semaphore:
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(6)
+        return self._sem
+
+    def _headers(self, url: str, is_json: bool = False, post: bool = False) -> dict[str, str]:
         host = (urlparse(url).netloc or "").lower()
         referer = "https://www.copart.ca/" if "copart.ca" in host else "https://www.copart.com/"
-        return {
+        headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -48,13 +301,19 @@ class LotParserService:
             "Accept-Language": "en-US,en;q=0.9,uk;q=0.8",
             "Cache-Control": "no-cache",
         }
+        if post:
+            headers["Content-Type"] = "application/json"
+            headers["X-Requested-With"] = "XMLHttpRequest"
+        return headers
 
-    def _prune_photos(self) -> None:
-        if len(self._photo_cache) <= self.max_photo_cache:
-            return
-        oldest = sorted(self._photo_cache.items(), key=lambda x: x[1][0])
-        for key, _ in oldest[: len(self._photo_cache) - self.max_photo_cache]:
-            self._photo_cache.pop(key, None)
+    async def _get(self, url: str, *, is_json: bool = False, timeout: float | None = None) -> httpx.Response | None:
+        try:
+            async with self._get_sem():
+                async with httpx.AsyncClient(timeout=timeout or self.timeout, follow_redirects=True) as client:
+                    return await client.get(url, headers=self._headers(url, is_json=is_json))
+        except httpx.HTTPError as exc:
+            logger.debug("GET %s failed: %s", url, exc)
+            return None
 
     @staticmethod
     def extract_lot_number(text: str) -> tuple[str, str]:
@@ -72,151 +331,316 @@ class LotParserService:
         m = VIN_RE.search((text or "").upper())
         return m.group(0) if m else ""
 
-    async def get_lot_cached(self, lot_key: str) -> dict[str, Any] | None:
-        now = time.monotonic()
-        mem = self._mem_lot_cache.get(lot_key)
-        if mem and now - mem[0] < self.lot_ttl:
-            return dict(mem[1])
+    # ------------------------------------------------ кеш
 
-        db_data = await asyncio.to_thread(get_lot_cache_sync, lot_key, self.lot_ttl)
-        if db_data:
-            self._mem_lot_cache[lot_key] = (now, dict(db_data))
-            return dict(db_data)
-        return None
+    async def get_lot_cached(self, lot_key: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(get_lot_cache_sync, lot_key, self.lot_ttl)
 
     async def set_lot_cached(self, lot_key: str, data: dict[str, Any]) -> None:
-        self._mem_lot_cache[lot_key] = (time.monotonic(), dict(data))
         await asyncio.to_thread(set_lot_cache_sync, lot_key, data)
 
-    def _normalize_solr_lot(self, lot_id: str, domain: str, data: dict[str, Any]) -> dict[str, Any]:
-        images: list[str] = []
-        for candidate in (data.get("tims"), data.get("hfurl"), data.get("lfd")):
-            if isinstance(candidate, str) and candidate.startswith("http") and candidate not in images:
-                images.append(candidate)
-
-        for key in ("images", "lotImages"):
-            arr = data.get(key)
-            if isinstance(arr, list):
-                for item in arr:
-                    u = item.get("url") or item.get("link") if isinstance(item, dict) else item
-                    if isinstance(u, str) and u.startswith("http") and u not in images:
-                        images.append(u)
-
-        eng_str = str(data.get("egn") or data.get("engn") or "")
-        vol_m = re.search(r"(\d\.\d)", eng_str)
-        volume = float(vol_m.group(1)) if vol_m else 2.0
-
-        return {
-            "auction": "Copart",
-            "lot_number": str(data.get("ln") or lot_id),
-            "title": str(data.get("ld") or f"Lot #{lot_id}").strip(),
-            "year": str(data.get("lcy") or ""),
-            "vin": str(data.get("fv") or data.get("vin") or "").strip(),
-            "engine": eng_str or str(data.get("ft") or ""),
-            "volume": volume,
-            "location": str(data.get("yn") or "").strip(),
-            "damage": str(data.get("dd") or "").strip(),
-            "odometer": str(data.get("orr") or "").strip(),
-            "buy_now": data.get("bnp") or 0,
-            "bid": data.get("hb") or data.get("la") or 0,
-            "seller": str(data.get("scn") or "").strip(),
-            "sale_status": str(data.get("ess") or data.get("ts") or "").strip(),
-            "doc_type": str(data.get("tgd") or data.get("ts") or "").strip(),
-            "url": f"https://www.{domain}/lot/{lot_id}",
-            "image_url": images[0] if images else "",
-            "images": images[:8],
-            "from_cache": False,
-        }
+    # ------------------------------------------------ Copart: картка лоту
 
     async def fetch_copart_lot(self, lot_id: str, domain: str = "copart.com") -> dict[str, Any] | None:
         if not lot_id:
             return None
-        lot_key = f"copart:{domain}:{lot_id}"
-        cached = await self.get_lot_cached(lot_key)
+        cached = await self.get_lot_cached(lot_id)
         if cached:
-            return {**cached, "from_cache": True}
+            return cached
 
-        domains = [domain] + ([d for d in ("copart.com", "copart.ca") if d != domain])
+        domains = [domain] + [d for d in ("copart.com", "copart.ca") if d != domain]
         result: dict[str, Any] | None = None
 
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
-            # 1. Solr JSON API
+        for d in domains:
+            site_key = "copart_ca" if "copart.ca" in d else "copart_us"
+            api_url = f"https://www.{d}/public/data/lotdetails/solr/{lot_id}"
+            resp = await self._get(api_url, is_json=True)
+            if resp is None or resp.status_code != 200:
+                continue
+            try:
+                payload = resp.json()
+            except ValueError:
+                continue
+            details = (payload.get("data") or {}).get("lotDetails") if isinstance(payload, dict) else None
+            if isinstance(details, dict) and details:
+                result = normalize_copart_item({**details, "ln": details.get("ln") or lot_id}, site_key)
+                if result:
+                    break
+
+        if not result:
             for d in domains:
-                api_url = f"https://www.{d}/public/data/lotdetails/solr/{lot_id}"
-                try:
-                    resp = await client.get(api_url, headers=self._headers(api_url, is_json=True))
-                    if resp.status_code == 200:
-                        payload = resp.json()
-                        data = (payload.get("data") or {}).get("lotDetails") if isinstance(payload, dict) else None
-                        if isinstance(data, dict) and data:
-                            result = self._normalize_solr_lot(lot_id, d, data)
-                            break
-                except Exception:
+                site_key = "copart_ca" if "copart.ca" in d else "copart_us"
+                lot_url = f"https://www.{d}/lot/{lot_id}"
+                resp = await self._get(lot_url)
+                if resp is None or resp.status_code != 200 or not resp.text:
                     continue
-
-            # 2. Fallback HTML / __NEXT_DATA__ / og:image
-            if not result:
-                for d in domains:
-                    lot_url = f"https://www.{d}/lot/{lot_id}"
-                    try:
-                        resp = await client.get(lot_url, headers=self._headers(lot_url, is_json=False))
-                        if resp.status_code != 200 or not resp.text:
-                            continue
-                        soup = BeautifulSoup(resp.text, "html.parser")
-                        og_title = soup.find("meta", property="og:title")
-                        og_image = soup.find("meta", property="og:image")
-                        title = (og_title.get("content") if og_title else "") or ""
-                        image_url = (og_image.get("content") if og_image else "") or ""
-
-                        # Попробуем вытащить JSON с lotDetails из скриптов
-                        next_script = soup.find("script", id="__NEXT_DATA__")
-                        if next_script and next_script.string:
-                            try:
-                                raw_json = json.loads(next_script.string)
-                                blob = json.dumps(raw_json)
-                                vin_m = VIN_RE.search(blob)
-                                vin = vin_m.group(0) if vin_m else ""
-                            except Exception:
-                                vin = ""
-                        else:
-                            vin = ""
-
-                        if title or image_url:
-                            result = {
-                                "auction": "Copart",
-                                "lot_number": lot_id,
-                                "title": title.strip() or f"Lot #{lot_id}",
-                                "year": "",
-                                "vin": vin,
-                                "engine": "",
-                                "volume": 2.0,
-                                "location": "",
-                                "damage": "",
-                                "odometer": "",
-                                "buy_now": 0,
-                                "bid": 0,
-                                "seller": "",
-                                "sale_status": "",
-                                "doc_type": "",
-                                "url": lot_url,
-                                "image_url": image_url if image_url.startswith("http") else "",
-                                "images": [image_url] if image_url.startswith("http") else [],
-                                "from_cache": False,
-                            }
-                            break
-                    except Exception:
-                        continue
+                soup = BeautifulSoup(resp.text, "html.parser")
+                og_title = soup.find("meta", property="og:title")
+                og_image = soup.find("meta", property="og:image")
+                title = str((og_title.get("content") if og_title else "") or "").strip()
+                image = str((og_image.get("content") if og_image else "") or "").strip()
+                if title or image:
+                    site = AUCTION_SITES[site_key]
+                    result = {
+                        "lot_number": lot_id,
+                        "title": title or f"Лот {lot_id}",
+                        "year": 0,
+                        "make": "",
+                        "model": "",
+                        "auction": site["label"],
+                        "site_key": site_key,
+                        "region": site["region"],
+                        "currency": site["currency"],
+                        "bid": 0,
+                        "buy_now": 0,
+                        "price": 0,
+                        "mileage_mi": 0,
+                        "fuel": "",
+                        "volume": None,
+                        "drive": "",
+                        "transmission": "",
+                        "damage": "",
+                        "condition": "",
+                        "run_and_drive": False,
+                        "location": "",
+                        "vin": "",
+                        "sale_ts": None,
+                        "url": lot_url,
+                        "image_url": image if image.startswith("http") else "",
+                        "images": [image] if image.startswith("http") else [],
+                        "enriched": False,
+                    }
+                    break
 
         if result:
-            await self.set_lot_cached(lot_key, result)
+            await self.set_lot_cached(lot_id, result)
         return result
 
-    async def fetch_photo_bytes(self, urls: list[str]) -> tuple[bytes, str] | None:
-        candidates = [
-            u.strip()
-            for u in (urls or [])
-            if isinstance(u, str) and u.strip().startswith(("http://", "https://"))
+    # ------------------------------------------------ Copart: пошук
+
+    async def search_copart(self, site_key: str, query: str, size: int = 100) -> list[dict[str, Any]]:
+        site = AUCTION_SITES[site_key]
+        base = f"https://{site['domain']}"
+        q = (query or "").strip() or "*"
+        attempts: list[tuple[str, dict[str, Any]]] = [
+            (
+                "/public/lots/search-results",
+                {
+                    "query": [q],
+                    "filter": {},
+                    "sort": ["auction_date_type desc", "auction_date_utc asc"],
+                    "page": 0,
+                    "size": size,
+                    "start": 0,
+                    "watchListOnly": False,
+                    "freeFormSearch": True,
+                    "hideImages": False,
+                    "defaultSort": False,
+                    "specificRowProvided": False,
+                    "displayName": "",
+                    "searchName": "",
+                    "backUrlOld": "",
+                    "backUrlNew": "",
+                    "includeTagByField": {},
+                },
+            ),
+            (
+                "/public/lots/search",
+                {"query": [q], "size": size, "start": 0, "watchListOnly": False},
+            ),
         ]
+
+        async with httpx.AsyncClient(timeout=self.search_timeout, follow_redirects=True) as client:
+            for path, body in attempts:
+                url = base + path
+                try:
+                    resp = await client.post(url, json=body, headers=self._headers(url, is_json=True, post=True))
+                except httpx.HTTPError as exc:
+                    logger.warning("Copart %s: помилка запиту: %s", site_key, exc)
+                    continue
+                if resp.status_code != 200:
+                    logger.warning("Copart %s%s -> HTTP %s (можливо, захист від ботів)", site_key, path, resp.status_code)
+                    continue
+                try:
+                    payload = resp.json()
+                except ValueError:
+                    logger.warning("Copart %s%s: відповідь не JSON", site_key, path)
+                    continue
+                items = ((payload.get("data") or {}).get("results") or {}).get("content") or []
+                lots = [l for l in (normalize_copart_item(it, site_key) for it in items if isinstance(it, dict)) if l]
+                if lots:
+                    return lots
+        return []
+
+    async def search_iaai(self, site_key: str, query: str) -> list[dict[str, Any]]:
+        """IAAI не має публічного API без авторизації — живий пошук недоступний.
+        Лоти IAAI показуються лише з кешу бота (див. find_lots)."""
+        return []
+
+    # ------------------------------------------------ загальний пошук за фільтрами
+
+    async def find_lots(self, filters: dict[str, Any], limit: int = MAX_LOTS) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        site_key = str(filters.get("site") or "copart_us")
+        if site_key not in AUCTION_SITES:
+            site_key = "copart_us"
+        site = AUCTION_SITES[site_key]
+
+        make = str(filters.get("make") or "ANY")
+        model = str(filters.get("model") or "ANY")
+        query = " ".join(p for p in (make, model) if p and p != "ANY") or "*"
+
+        meta: dict[str, Any] = {"live_supported": site["source"] == "copart", "live_ok": False}
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def add(lots: list[dict[str, Any]]) -> None:
+            for lot in lots:
+                number = str(lot.get("lot_number") or "")
+                if number and number not in seen:
+                    seen.add(number)
+                    result.append(lot)
+
+        try:
+            if site["source"] == "copart":
+                live = await self.search_copart(site_key, query)
+            else:
+                live = await self.search_iaai(site_key, query)
+        except Exception:
+            logger.exception("Живий пошук %s завершився помилкою", site_key)
+            live = []
+
+        if live:
+            meta["live_ok"] = True
+            await asyncio.to_thread(set_lot_cache_many, live)
+            matched = [l for l in live if lot_matches(l, filters)]
+            matched.sort(key=lambda l: (l.get("sale_ts") is None, l.get("sale_ts") or 0))
+            add(matched)
+
+        if len(result) < limit:
+            try:
+                cached = await asyncio.to_thread(get_cached_lots, 400, 86400)
+            except Exception:
+                logger.exception("Не вдалося прочитати кеш лотів")
+                cached = []
+            stale_before = time.time() - 12 * 3600
+            add(
+                [
+                    l
+                    for l in cached
+                    if l.get("site_key") == site_key
+                    and not (l.get("sale_ts") and l["sale_ts"] < stale_before)
+                    and lot_matches(l, filters)
+                ]
+            )
+
+        return result[:limit], meta
+
+    # ------------------------------------------------ Bidfax: фото, VIN, середня ціна
+
+    async def _bidfax_page(self, query: str) -> str | None:
+        key = query.strip().lower()
+        cached = self._bidfax_cache.get(key)
+        if cached and time.monotonic() - cached[0] < 3600:
+            return cached[1]
+        resp = await self._get(f"https://en.bidfax.info/?search={quote_plus(query)}", timeout=6.0)
+        if resp is None or resp.status_code != 200 or not resp.text:
+            return None
+        if len(self._bidfax_cache) > 200:
+            self._bidfax_cache.clear()
+        self._bidfax_cache[key] = (time.monotonic(), resp.text)
+        return resp.text
+
+    async def fetch_vin_bidfax(self, lot_number: str) -> str:
+        html_text = await self._bidfax_page(lot_number)
+        if not html_text or lot_number not in html_text:
+            return ""
+        m = VIN_RE.search(html_text.upper())
+        return m.group(0) if m else ""
+
+    async def fetch_bidfax_photo(self, query: str) -> str:
+        html_text = await self._bidfax_page(query)
+        if not html_text:
+            return ""
+        soup = BeautifulSoup(html_text, "html.parser")
+        for img in soup.find_all("img"):
+            src = str(img.get("src") or img.get("data-src") or "")
+            low = src.lower()
+            if src.startswith("http") and "logo" not in low and any(k in low for k in ("copart", "iaai")):
+                return src
+        return ""
+
+    async def fetch_bidfax_avg(self, lot: dict[str, Any]) -> int | None:
+        """Реальна середня за 'Final bid' на сторінці Bidfax. Якщо даних нема — None (нічого не вигадуємо)."""
+        parts = [str(lot.get("year") or ""), str(lot.get("make") or ""), str(lot.get("model") or "")]
+        query = " ".join(p for p in parts if p).strip()
+        if not query:
+            return None
+        html_text = await self._bidfax_page(query)
+        if not html_text:
+            return None
+        text = BeautifulSoup(html_text, "html.parser").get_text(" ", strip=True)
+        values: list[int] = []
+        for raw in BIDFAX_PRICE_RE.findall(text):
+            digits = raw.replace(",", "")
+            if digits.isdigit() and 300 <= int(digits) <= 150000:
+                values.append(int(digits))
+        if len(values) < 2:
+            return None
+        return int(statistics.median(values))
+
+    async def _page_image(self, url: str) -> str:
+        resp = await self._get(url)
+        if resp is None or resp.status_code != 200 or not resp.text:
+            return ""
+        soup = BeautifulSoup(resp.text, "html.parser")
+        og = soup.find("meta", property="og:image")
+        content = str((og.get("content") if og else "") or "")
+        return content if content.startswith("http") else ""
+
+    async def enrich_lot(self, lot: dict[str, Any]) -> dict[str, Any]:
+        """Добирає фото, повний VIN і середню ціну Bidfax. Безпечно викликати повторно."""
+        lot = dict(lot)
+        if lot.get("enriched"):
+            return lot
+        number = str(lot.get("lot_number") or "")
+
+        try:
+            if not lot.get("image_url") and lot.get("url"):
+                image = await self._page_image(str(lot["url"]))
+                if not image and number:
+                    image = await self.fetch_bidfax_photo(number)
+                if image:
+                    lot["image_url"] = image
+                    lot["images"] = [image]
+        except Exception:
+            logger.debug("enrich photo failed for %s", number, exc_info=True)
+
+        try:
+            if number and not _valid_vin(lot.get("vin")):
+                lot["vin"] = await self.fetch_vin_bidfax(number)
+        except Exception:
+            logger.debug("enrich vin failed for %s", number, exc_info=True)
+
+        try:
+            if "bidfax_avg" not in lot:
+                lot["bidfax_avg"] = await self.fetch_bidfax_avg(lot)
+        except Exception:
+            logger.debug("enrich bidfax failed for %s", number, exc_info=True)
+
+        lot["enriched"] = True
+        return lot
+
+    # ------------------------------------------------ фото як байти (запасний варіант для Telegram)
+
+    def _prune_photos(self) -> None:
+        if len(self._photo_cache) <= self.max_photo_cache:
+            return
+        oldest = sorted(self._photo_cache.items(), key=lambda x: x[1][0])
+        for key, _ in oldest[: len(self._photo_cache) - self.max_photo_cache]:
+            self._photo_cache.pop(key, None)
+
+    async def fetch_photo_bytes(self, urls: list[str]) -> tuple[bytes, str] | None:
+        candidates = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip().startswith(("http://", "https://"))]
         if not candidates:
             return None
 
@@ -230,15 +654,16 @@ class LotParserService:
         async with httpx.AsyncClient(timeout=min(self.timeout, 5.5), follow_redirects=True) as client:
             for url in candidates[:5]:
                 try:
-                    resp = await client.get(url, headers=self._headers(url, is_json=False))
-                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                    if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 1024:
-                        key = hashlib.sha256(url.encode("utf-8")).hexdigest()
-                        self._photo_cache[key] = (now, resp.content, ctype)
-                        self._prune_photos()
-                        return resp.content, ctype
-                except asyncio.TimeoutError:
+                    resp = await client.get(url, headers=self._headers(url))
+                except httpx.HTTPError:
                     continue
-                except Exception:
-                    continue
+                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 1024:
+                    key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+                    self._photo_cache[key] = (now, resp.content, ctype)
+                    self._prune_photos()
+                    return resp.content, ctype
         return None
+
+
+parser = LotParserService()
