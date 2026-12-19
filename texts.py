@@ -1,5 +1,11 @@
+import html
+from datetime import datetime, timezone
 from typing import Any
-from keyboards import AUCTION_LABELS
+
+from config import AUCTION_SITES
+from keyboards import OPTION_LABELS
+
+TOTAL_STEPS = 11
 
 WELCOME_TEXT = (
     "👋 <b>Вітаємо в AutoShine Import!</b>\n\n"
@@ -21,133 +27,214 @@ HOW_IT_WORKS_TEXT = (
     "5️⃣ <b>Передача авто:</b> отримуєте готовий автомобіль з повним пакетом документів для постановки на облік."
 )
 
-MANAGER_TEXT = (
-    "👨‍💼 <b>Зв'язок з менеджером AutoShine Import</b>\n\n"
-    "Підкажемо по реальному стану авто, пошкодженнях, термінах доставки та точній сумі під ключ в Україні.\n"
-    "Натисніть кнопку нижче або надішліть свій запит — менеджер усе перевірить та відповість."
+HELP_TEXT = (
+    "<b>Команди бота:</b>\n"
+    "/start — головне меню\n"
+    "/lot <code>номер</code> — картка лоту Copart\n"
+    "/watch <code>запит</code> — зберегти запит\n"
+    "/unwatch <code>номер</code> — видалити збережений запит\n"
+    "/cancel — скасувати поточну дію\n\n"
+    "Також можна просто надіслати VIN (17 символів) — покажу посилання на історію авто."
 )
+
+GENERIC_ERROR_TEXT = "⚠️ Щось пішло не так. Спробуйте ще раз або зверніться до менеджера."
+
+DAMAGE_UA = {
+    "FRONT END": "Передня частина",
+    "REAR END": "Задня частина",
+    "SIDE": "Бік",
+    "LEFT SIDE": "Лівий бік",
+    "RIGHT SIDE": "Правий бік",
+    "ALL OVER": "По всьому кузову",
+    "MECHANICAL": "Механічні пошкодження",
+    "MINOR DENT/SCRATCHES": "Дрібні вм'ятини / подряпини",
+    "NORMAL WEAR": "Звичайний знос",
+    "HAIL": "Град",
+    "WATER/FLOOD": "Затоплення",
+    "BURN": "Вогонь",
+    "BURN - ENGINE": "Вогонь (двигун)",
+    "VANDALISM": "Вандалізм",
+    "ROLLOVER": "Перекидання",
+    "UNDERCARRIAGE": "Днище",
+    "TOP/ROOF": "Дах",
+    "STRIPPED": "Роздягнене авто",
+}
+
+FUEL_LABELS = {"gasoline": "Бензин", "hybrid": "Гібрид", "diesel": "Дизель", "electric": "Електро"}
+DRIVE_LABELS = {"AWD": "Повний (AWD/4WD)", "FWD": "Передній (FWD)", "RWD": "Задній (RWD)"}
+TRANS_LABELS = {"AT": "Автомат", "MT": "Механіка"}
 
 
 def _fmt_money(amount: int | float) -> str:
     return f"{int(round(amount)):,}".replace(",", " ")
 
 
-def build_filter_summary(filters: dict[str, Any]) -> str:
-    auc = AUCTION_LABELS.get(filters.get("auction", ""), filters.get("auction", "США"))
-    brand = filters.get("brand", "Будь-яка марка")
-    model = filters.get("model")
-    model_str = "" if not model or model == "ANY" else f" {model}"
-    year_lbl = filters.get("year_label")
-    year_str = f", {year_lbl}" if year_lbl and year_lbl != "ANY" else ""
-    price_max = filters.get("price_max")
-    cur = "CAD" if str(filters.get("auction", "")).endswith("_CA") else "$"
-    price_str = f", до {_fmt_money(price_max)} {cur}" if price_max else ""
-    return f"{brand}{model_str} ({auc}{year_str}{price_str})"
+def _money_cur(amount: int | float, currency: str) -> str:
+    return f"{_fmt_money(amount)} {'CAD' if currency == 'CAD' else '$'}"
 
 
-def format_rich_lot_card(lot: dict[str, Any], turnkey_usd: int) -> str:
-    auc_label = AUCTION_LABELS.get(lot.get("auction", ""), lot.get("auction", "Аукціон"))
-    cur_sym = "CAD" if lot.get("currency") == "CAD" else "$"
-    price = _fmt_money(lot.get("price", 0))
-    mileage_mi = int(lot.get("mileage") or 0)
-    mileage_km = int(round(mileage_mi * 1.609))
-    mileage_str = (
-        f"{_fmt_money(mileage_mi)} миль (~{_fmt_money(mileage_km)} км)"
-        if mileage_mi > 0
-        else "Уточнюється"
-    )
+def plural_variants(n: int) -> str:
+    if 11 <= n % 100 <= 14:
+        return "варіантів"
+    if n % 10 == 1:
+        return "варіант"
+    if 2 <= n % 10 <= 4:
+        return "варіанти"
+    return "варіантів"
 
-    drive_map = {
-        "AWD": "Повний (AWD)",
-        "4WD": "Повний (4WD)",
-        "FWD": "Передній (FWD)",
-        "RWD": "Задній (RWD)",
-    }
-    drive_raw = str(lot.get("drive") or "").upper()
-    drive_str = drive_map.get(drive_raw, drive_raw or "Уточнюється")
 
-    eng = lot.get("engine") or "Бензин"
-    vol = float(lot.get("volume") or 0)
-    eng_str = "Електро" if lot.get("engine_code") == "electric" else f"{eng} ({vol:.1f} л)"
+def step_text(step_number: int, text: str) -> str:
+    return f"<b>Крок {step_number}/{TOTAL_STEPS}.</b> {text}"
 
-    run_status = "✅ Заводиться і їде (Run & Drive)" if lot.get("run_and_drive") else "⚠️ Потребує перевірки ходу"
-    sale_date = lot.get("auction_date") or "Найближчі торги"
+
+# ------------------------------------------------------------ підсумок пошуку
+
+def _opt(field: str, value: Any) -> str:
+    value = str(value or "ANY")
+    labels = OPTION_LABELS.get(field, {})
+    if value in labels:
+        return labels[value]
+    if field == "bn" and value.isdigit():
+        return f"До {_fmt_money(int(value))} $"
+    return value
+
+
+def car_label_from(filters: dict[str, Any]) -> str:
+    parts = [str(filters.get(k) or "") for k in ("make", "model") if str(filters.get(k) or "ANY") != "ANY"]
+    return " ".join(parts) or "авто"
+
+
+def human_summary(filters: dict[str, Any]) -> str:
+    esc = html.escape
+    site_label = AUCTION_SITES.get(str(filters.get("site")), {}).get("label", "—")
+    car = car_label_from(filters)
+    car = "Будь-яка марка" if car == "авто" else car
+    year = filters.get("year") or "ANY"
+    year_text = "будь-який рік" if year == "ANY" else str(year)
+    is_ev = filters.get("fuel") == "ev"
+    volume = "—" if is_ev else _opt("vol", filters.get("volume"))
+    mileage = _opt("mile", filters.get("mileage"))
+    if mileage.startswith("До"):
+        mileage = "до" + mileage[2:]
 
     return (
-        f"🚘 <b>{lot.get('year', '')} {lot.get('title', 'Автомобіль')}</b>\n"
-        f"🏛 <b>Майданчик:</b> {auc_label} · Лот <code>{lot.get('lot_number', '—')}</code>\n"
-        f"💵 <b>Поточна ціна на торгах:</b> <b>{price} {cur_sym}</b>\n"
-        f"🇺🇦 <b>Орієнтовно «під ключ» в Україні:</b> <b>~{_fmt_money(turnkey_usd)} $</b>\n"
-        f"<i>(включено доставку, розмитнення, брокера та сертифікацію; без вартості ремонту)</i>\n\n"
-        f"📅 <b>Коли торги:</b> {sale_date}\n"
-        f"🛣 <b>Пробіг:</b> {mileage_str}\n"
-        f"⚙️ <b>Двигун та привід:</b> {eng_str} · {drive_str}\n"
-        f"🔧 <b>Пошкодження:</b> {lot.get('damage') or 'Вказано в картці лоту'}\n"
-        f"🚦 <b>Стан:</b> {run_status}\n"
-        f"📍 <b>Локація:</b> {lot.get('location') or 'США / Канада'}\n"
-        f"🔑 <b>VIN:</b> <code>{lot.get('vin') or 'За запитом'}</code>"
+        f"• Майданчик: <b>{esc(site_label)}</b>\n"
+        f"• Авто: <b>{esc(car)}</b> ({esc(year_text)})\n"
+        f"• Паливо / Об'єм: <b>{_opt('fuel', filters.get('fuel'))}</b> / <b>{volume}</b>\n"
+        f"• Привід / КПП: <b>{_opt('drive', filters.get('drive'))}</b> / <b>{_opt('trans', filters.get('transmission'))}</b>\n"
+        f"• Пробіг: <b>{mileage}</b>\n"
+        f"• День аукціону: <b>{_opt('day', filters.get('auction_day'))}</b>\n"
+        f"• Бюджет: <b>{_opt('bn', filters.get('budget'))}</b>"
     )
 
 
+# ------------------------------------------------------------ картка лоту
+
+def format_lot_card(lot: dict[str, Any], turnkey_usd: int | None = None) -> str:
+    esc = html.escape
+    currency = str(lot.get("currency") or "USD")
+    bid = int(lot.get("bid") or 0)
+    buy_now = int(lot.get("buy_now") or 0)
+
+    if bid > 0:
+        price_line = f"💵 <b>Поточна ціна на торгах:</b> <b>{_money_cur(bid, currency)}</b>"
+        if buy_now > 0:
+            price_line += f" · Buy Now: {_money_cur(buy_now, currency)}"
+    elif buy_now > 0:
+        price_line = f"💵 <b>Ціна Buy Now:</b> <b>{_money_cur(buy_now, currency)}</b>"
+    else:
+        price_line = "💵 <b>Ціна:</b> уточнюється (ставок ще немає)"
+
+    if turnkey_usd:
+        turnkey_line = (
+            f"🇺🇦 <b>Орієнтовно «під ключ» в Україні:</b> <b>~{_fmt_money(turnkey_usd)} $</b>\n"
+            "<i>(доставка, розмитнення, брокер і сертифікація; без вартості ремонту)</i>"
+        )
+    else:
+        turnkey_line = "🇺🇦 <b>Під ключ в Україні:</b> розрахує менеджер після уточнення ціни"
+
+    bidfax_avg = lot.get("bidfax_avg")
+    bidfax_line = (
+        f"\n📊 <b>Середня ціна продажу (Bidfax):</b> ~{_fmt_money(bidfax_avg)} $" if bidfax_avg else ""
+    )
+
+    ts = lot.get("sale_ts")
+    if ts:
+        sale_date = datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%d.%m.%Y")
+    else:
+        sale_date = "Найближчі торги"
+
+    miles = int(lot.get("mileage_mi") or 0)
+    mileage = f"{_fmt_money(miles)} миль (~{_fmt_money(miles * 1.609)} км)" if miles > 0 else "Уточнюється"
+
+    fuel = str(lot.get("fuel") or "")
+    parts: list[str] = []
+    if fuel:
+        fuel_text = FUEL_LABELS.get(fuel, fuel)
+        volume = lot.get("volume")
+        if volume and fuel != "electric":
+            fuel_text += f" ({float(volume):.1f} л)"
+        parts.append(fuel_text)
+    if lot.get("drive"):
+        parts.append(DRIVE_LABELS.get(lot["drive"], lot["drive"]))
+    if lot.get("transmission"):
+        parts.append(TRANS_LABELS.get(lot["transmission"], lot["transmission"]))
+    engine_line = " · ".join(parts) or "Уточнюється"
+
+    damage_raw = str(lot.get("damage") or "").strip()
+    damage = DAMAGE_UA.get(damage_raw.upper(), damage_raw.title()) if damage_raw else "Вказано в картці лоту"
+
+    if lot.get("run_and_drive"):
+        state = "✅ Заводиться і їде (Run & Drive)"
+    elif lot.get("condition"):
+        state = "⚠️ Потребує перевірки ходу"
+    else:
+        state = "Уточнюється в картці лоту"
+
+    number = esc(str(lot.get("lot_number") or "—"))
+    vin = esc(str(lot.get("vin") or "")) or "За запитом"
+
+    return (
+        f"🚘 <b>{esc(str(lot.get('title') or 'Автомобіль'))}</b>\n"
+        f"🏛 <b>Майданчик:</b> {esc(str(lot.get('auction') or 'Аукціон'))} · Лот <code>{number}</code>\n"
+        f"{price_line}\n"
+        f"{turnkey_line}{bidfax_line}\n\n"
+        f"📅 <b>Коли торги:</b> {sale_date}\n"
+        f"🛣 <b>Пробіг:</b> {mileage}\n"
+        f"⚙️ <b>Двигун та привід:</b> {esc(engine_line)}\n"
+        f"🔧 <b>Пошкодження:</b> {esc(damage)}\n"
+        f"🚦 <b>Стан:</b> {state}\n"
+        f"📍 <b>Локація:</b> {esc(str(lot.get('location') or 'США / Канада'))}\n"
+        f"🔑 <b>VIN:</b> <code>{vin}</code>"
+    )
+
+
+# ------------------------------------------------------------ детальний розрахунок
+
 def format_calc_breakdown(title: str, calc: dict[str, Any]) -> str:
-    lot_usd = calc.get("lot_price_usd", calc.get("lot_price", calc.get("lot_usd", 0)))
+    lot_usd = calc.get("lot_price_usd", 0)
     auction_fee = calc.get("auction_fee", 0)
-    delivery_klaipeda = calc.get("delivery_klaipeda", calc.get("delivery", calc.get("shipping", 0)))
-    body_surcharge = calc.get("body_surcharge", 0)
-    extra_surcharge = calc.get("extra_surcharge", 0)
-    mandatory_insurance = calc.get("mandatory_insurance", calc.get("insurance_photo", 0))
-    klaipeda_storage = calc.get("klaipeda_storage", 0)
-    expedition = calc.get("expedition", calc.get("broker", calc.get("broker_cert", 0)))
-    tow_klaipeda_lviv = calc.get("tow_klaipeda_lviv", 0)
-    lviv_kharkiv_delivery = calc.get("lviv_kharkiv_delivery", 0)
-    customs_total = calc.get("customs_total", calc.get("customs", 0))
+    shipping = calc.get("shipping", 0)
+    broker = calc.get("broker_cert", 0)
     duty = calc.get("duty", 0)
     excise = calc.get("excise", 0)
     vat = calc.get("vat", 0)
-    certification = calc.get("certification", 0)
-    pension_fund = calc.get("pension_fund", 0)
-    service_fee = calc.get("service_fee", 0)
+    customs_total = calc.get("customs_total", duty + excise + vat)
     total = calc.get("total", 0)
 
     lines = [
         "🧮 <b>Детальний розрахунок «під ключ»</b>",
-        f"🚘 <b>Авто:</b> {title}",
+        f"🚘 <b>Авто:</b> {html.escape(title)}",
         "",
-        f"• <b>Фінальна ставка:</b> {_fmt_money(lot_usd)} $",
+        f"• <b>Ставка на лот:</b> {_fmt_money(lot_usd)} $",
         f"• <b>Збір аукціону:</b> {_fmt_money(auction_fee)} $",
-        f"• <b>Доставка до Klaipėda:</b> {_fmt_money(delivery_klaipeda)} $",
+        f"• <b>Доставка до України:</b> {_fmt_money(shipping)} $",
+        f"• <b>Брокер, сертифікація, супровід:</b> {_fmt_money(broker)} $",
+        f"• <b>Розмитнення у {datetime.now().year} році:</b> {_fmt_money(customs_total)} $",
+        f"  └ <i>мито {_fmt_money(duty)} $ · акциз {_fmt_money(excise)} $ · ПДВ {_fmt_money(vat)} $</i>",
+        "",
+        f"💰 <b>Загальна вартість (орієнтовно): ~{_fmt_money(total)} $</b>",
+        "<i>Розрахунок попередній і не враховує ремонт після аукціону. "
+        "Точний кошторис по лоту уточнить менеджер.</i>",
     ]
-    if body_surcharge:
-        lines.append(f"  └ <i>доплата за габарити:</i> {_fmt_money(body_surcharge)} $")
-    if extra_surcharge:
-        lines.append(f"  └ <i>додаткові платежі:</i> {_fmt_money(extra_surcharge)} $")
-    if mandatory_insurance:
-        lines.append(f"• <b>Обов'язкове страхування:</b> {_fmt_money(mandatory_insurance)} $")
-        lines.append("  └ <i>ремонт пошкоджень при доставці за рахунок страхування</i>")
-    if klaipeda_storage:
-        lines.append(f"• <b>Орієнтовна стоянка в Клайпеді:</b> {_fmt_money(klaipeda_storage)} $")
-    if expedition:
-        lines.append(f"• <b>Експедиція та супровід:</b> {_fmt_money(expedition)} $")
-    if tow_klaipeda_lviv:
-        lines.append(f"• <b>Евакуатор Клайпеда — Львів:</b> {_fmt_money(tow_klaipeda_lviv)} $")
-    if lviv_kharkiv_delivery:
-        lines.append(f"• <b>Доставка авто Львів — Харків:</b> {_fmt_money(lviv_kharkiv_delivery)} $")
-    if customs_total or duty or excise or vat:
-        lines.append(f"• <b>Розмитнення у 2026 році:</b> {_fmt_money(customs_total or (duty + excise + vat))} $")
-        lines.append(
-            f"  └ <i>мито {_fmt_money(duty)} $ · акциз {_fmt_money(excise)} $ · ПДВ {_fmt_money(vat)} $</i>"
-        )
-    if certification:
-        lines.append(f"• <b>Сертифікація (середня):</b> {_fmt_money(certification)} $")
-    if pension_fund:
-        lines.append(f"• <b>Плата до Пенсійного фонду:</b> {_fmt_money(pension_fund)} $")
-    if service_fee:
-        lines.append(f"• <b>Послуги компанії:</b> {_fmt_money(service_fee)} $")
-    lines.extend(
-        [
-            "",
-            f"💰 <b>Загальна вартість (орієнтовно): ~{_fmt_money(total)} $</b>",
-            "<i>Примітка: розрахунок попередній і не враховує поточний ремонт після аукціону. Точний кошторис під конкретний лот уточнить менеджер.</i>",
-        ]
-    )
     return "\n".join(lines)
