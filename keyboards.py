@@ -49,28 +49,28 @@ YEARS_LIST = [f"{y}+" for y in range(2016, 2026)]
 FUEL_OPTIONS = {"gas": "⛽ Бензин", "ev": "⚡ Електро", "ANY": "Будь-яке"}
 VOLUME_OPTIONS = {"15": "1.5 л", "20": "2.0 л", "25": "2.5 л", "30": "3.0+ л", "ANY": "Будь-який"}
 DRIVE_OPTIONS = {
-    "FWD": "Передній (FWD)",
-    "RWD": "Задній (RWD)",
-    "AWD": "Повний (AWD/4WD)",
+    "FWD": "FWD",
+    "RWD": "RWD",
+    "AWD": "AWD/4WD",
     "ANY": "Будь-який",
 }
 TRANS_OPTIONS = {"AT": "Автомат", "MT": "Механіка", "ANY": "Будь-яка"}
 MILEAGE_OPTIONS = {
-    "50000": "До 50 тис. миль",
-    "100000": "До 100 тис. миль",
-    "150000": "До 150 тис. миль",
+    "50000": "До 50к миль",
+    "100000": "До 100к миль",
+    "150000": "До 150к миль",
     "ANY": "Будь-який",
 }
 DAY_OPTIONS = {
     "today": "Сьогодні",
     "tomorrow": "Завтра",
-    "3days": "Найближчі 3 дні",
+    "3days": "3 дні",
     "ANY": "Будь-який",
 }
 BUDGET_OPTIONS = {
-    "10000": "До 10 000 $",
-    "15000": "До 15 000 $",
-    "25000": "До 25 000 $",
+    "10000": "До 10к $",
+    "15000": "До 15к $",
+    "25000": "До 25к $",
     "ANY": "Будь-який бюджет",
 }
 
@@ -197,7 +197,7 @@ def volume_kb() -> InlineKeyboardMarkup:
 
 
 def drive_kb() -> InlineKeyboardMarkup:
-    return _options_kb("drive", "drive", DRIVE_OPTIONS, 1)
+    return _options_kb("drive", "drive", DRIVE_OPTIONS, 3)
 
 
 def trans_kb() -> InlineKeyboardMarkup:
@@ -205,15 +205,15 @@ def trans_kb() -> InlineKeyboardMarkup:
 
 
 def mileage_kb() -> InlineKeyboardMarkup:
-    return _options_kb("mile", "mile", MILEAGE_OPTIONS, 1)
+    return _options_kb("mile", "mile", MILEAGE_OPTIONS, 3)
 
 
 def day_kb() -> InlineKeyboardMarkup:
-    return _options_kb("day", "day", DAY_OPTIONS, 1)
+    return _options_kb("day", "day", DAY_OPTIONS, 3)
 
 
 def budget_kb() -> InlineKeyboardMarkup:
-    return _options_kb("bn", "budget", BUDGET_OPTIONS, 1)
+    return _options_kb("bn", "budget", BUDGET_OPTIONS, 3)
 
 
 # ------------------------------------------------------------ результати пошуку
