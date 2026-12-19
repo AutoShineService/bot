@@ -3,7 +3,7 @@ import logging
 
 from aiogram import F, Router
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InputMediaPhoto, Message
 
 from database import (
     get_lot_by_number,
@@ -36,8 +36,30 @@ async def _try_send_photo(message: Message, photo, caption: str, kb) -> bool:
         return False
 
 
-async def send_lot_card(message: Message, lot: dict, user_id: int | None = None) -> None:
-    """Фото зверху, під ним повна інформація та кнопки. Якщо фото недоступне — просто текст."""
+async def _try_send_album(message: Message, photos: list, caption: str, kb) -> bool:
+    if len(photos) < 2:
+        return False
+    try:
+        media = [
+            InputMediaPhoto(
+                media=photo,
+                caption=caption if idx == 0 and len(caption) <= 1024 else None,
+            )
+            for idx, photo in enumerate(photos[:4])
+        ]
+        await message.answer_media_group(media=media)
+        if len(caption) > 1024:
+            await message.answer(caption, reply_markup=kb)
+        else:
+            await message.answer("Дії по лоту:", reply_markup=kb)
+        return True
+    except Exception as exc:
+        logger.info("Не вдалося надіслати альбом фото: %s", exc)
+        return False
+
+
+async def send_lot_card(message: Message, lot: dict, user_id: int | None = None, *, album: bool = False) -> None:
+    """Фото зверху (або альбом 3–4 фото для підбору), під ним повна інформація та кнопки."""
     lot_no = str(lot.get("lot_number") or "")
     saved = False
     if user_id and lot_no:
@@ -50,9 +72,21 @@ async def send_lot_card(message: Message, lot: dict, user_id: int | None = None)
     kb = lot_card_kb(lot, saved=saved)
 
     urls = [u for u in [lot.get("image_url"), *(lot.get("images") or [])] if isinstance(u, str) and u.startswith("http")]
-    urls = list(dict.fromkeys(urls))
+    urls = list(dict.fromkeys(urls))[:4]
 
     if urls:
+        if album and len(urls) >= 3:
+            if await _try_send_album(message, urls, caption, kb):
+                return
+            downloaded_list = await parser.fetch_photos_bytes(urls, limit=4)
+            if len(downloaded_list) >= 3:
+                files = [
+                    BufferedInputFile(data, filename=f"lot_{i}.{'png' if 'png' in ctype else 'jpg'}")
+                    for i, (data, ctype) in enumerate(downloaded_list)
+                ]
+                if await _try_send_album(message, files, caption, kb):
+                    return
+
         if await _try_send_photo(message, urls[0], caption, kb):
             return
         downloaded = await parser.fetch_photo_bytes(urls)
