@@ -1,14 +1,22 @@
 import asyncio
+import html
 import logging
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
 
 from config import ADMIN_ID, MANAGER_USERNAME, NOTIFY_IDS, NOTIFY_USERNAMES
-from database import get_all_user_ids, get_bot_stats
+from database import get_all_user_ids, get_bot_stats, get_favorites_overview, get_recent_users
 
 router = Router(name="manager")
 logger = logging.getLogger(__name__)
@@ -21,8 +29,8 @@ class BroadcastStates(StatesGroup):
 def _is_manager(user_id: int | None, username: str | None) -> bool:
     if user_id and (user_id == ADMIN_ID or user_id in NOTIFY_IDS):
         return True
-    clean_username = (username or "").lstrip("@").strip().lower()
-    return bool(clean_username and clean_username in NOTIFY_USERNAMES)
+    clean = (username or "").lstrip("@").strip().lower()
+    return bool(clean and clean in NOTIFY_USERNAMES)
 
 
 def _manager_keyboard() -> InlineKeyboardMarkup:
@@ -30,133 +38,169 @@ def _manager_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="📊 Статистика", callback_data="mgr:stats"),
-                InlineKeyboardButton(text="📣 Рассылка", callback_data="mgr:broadcast"),
+                InlineKeyboardButton(text="📣 Розсилка", callback_data="mgr:broadcast"),
             ],
-            [InlineKeyboardButton(text="❌ Закрыть", callback_data="mgr:close")],
+            [
+                InlineKeyboardButton(text="⭐ Обране та хто взяв", callback_data="mgr:favs"),
+                InlineKeyboardButton(text="👥 Відвідувачі", callback_data="mgr:users"),
+            ],
+            [InlineKeyboardButton(text="❌ Закрити", callback_data="mgr:close")],
         ]
     )
 
 
-def _format_stats_text(stats: dict[str, int]) -> str:
+def _stats_text(stats: dict[str, int]) -> str:
     return (
         "<b>Панель менеджера</b>\n\n"
-        f"👥 Пользователей: <b>{stats.get('users', 0)}</b>\n"
-        f"🔔 Подписок (watches): <b>{stats.get('watches', 0)}</b>\n"
-        f"⚡ Лотов в кэше: <b>{stats.get('cached_lots', 0)}</b>\n"
-        f"👤 Менеджер: @{MANAGER_USERNAME}"
+        f"👥 Користувачів: <b>{stats.get('users', 0)}</b>\n"
+        f"🔔 Збережених запитів: <b>{stats.get('watches', 0)}</b>\n"
+        f"⭐ Записів в обраному: <b>{stats.get('favorites', 0)}</b>\n"
+        f"⚡ Лотів у кеші: <b>{stats.get('cached_lots', 0)}</b>\n"
+        f"👤 Менеджер: @{html.escape(MANAGER_USERNAME)}"
     )
+
+
+async def _show(callback: CallbackQuery, text: str) -> None:
+    if not callback.message:
+        return
+    try:
+        await callback.message.edit_text(text[:4000], reply_markup=_manager_keyboard())
+    except Exception:
+        await callback.message.answer(text[:4000], reply_markup=_manager_keyboard())
 
 
 @router.message(Command("admin", "manager", "stats"))
 async def cmd_manager_panel(message: Message) -> None:
     user = message.from_user
     if not user or not _is_manager(user.id, user.username):
-        await message.answer("⛔ Недостаточно прав для доступа к панели менеджера.")
+        await message.answer("⛔ Недостатньо прав для доступу до панелі менеджера.")
         return
-
     stats = await asyncio.to_thread(get_bot_stats)
-    await message.answer(_format_stats_text(stats), reply_markup=_manager_keyboard())
+    await message.answer(_stats_text(stats), reply_markup=_manager_keyboard())
 
 
-@router.callback_query(F.data == "mgr:stats")
-async def cb_manager_stats(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.startswith("mgr:"))
+async def cb_manager(callback: CallbackQuery, state: FSMContext) -> None:
     user = callback.from_user
     if not _is_manager(user.id, user.username):
-        await callback.answer("Нет доступа", show_alert=True)
+        await callback.answer("Немає доступу", show_alert=True)
         return
 
-    stats = await asyncio.to_thread(get_bot_stats)
-    await callback.answer("Обновлено")
-    if callback.message:
-        try:
-            await callback.message.edit_text(
-                _format_stats_text(stats),
-                reply_markup=_manager_keyboard(),
+    action = (callback.data or "").split(":", 1)[1]
+
+    if action == "close":
+        await state.clear()
+        await callback.answer()
+        if callback.message:
+            try:
+                await callback.message.delete()
+            except Exception:
+                pass
+        return
+
+    if action == "broadcast":
+        await state.set_state(BroadcastStates.waiting_text)
+        await callback.answer()
+        if callback.message:
+            await callback.message.answer(
+                "Надішліть текст розсилки одним повідомленням (підтримується HTML).\n"
+                "Для скасування — <code>/cancel</code>."
             )
-        except Exception:
-            await callback.message.answer(_format_stats_text(stats), reply_markup=_manager_keyboard())
-
-
-@router.callback_query(F.data == "mgr:broadcast")
-async def cb_manager_broadcast(callback: CallbackQuery, state: FSMContext) -> None:
-    user = callback.from_user
-    if not _is_manager(user.id, user.username):
-        await callback.answer("Нет доступа", show_alert=True)
         return
 
-    await state.set_state(BroadcastStates.waiting_text)
+    if action == "stats":
+        stats = await asyncio.to_thread(get_bot_stats)
+        await callback.answer("Оновлено")
+        await _show(callback, _stats_text(stats))
+        return
+
+    if action == "favs":
+        rows = await asyncio.to_thread(get_favorites_overview, 15)
+        await callback.answer()
+        if not rows:
+            await _show(callback, "⭐ В обраному поки нічого немає.")
+            return
+        lines = ["<b>⭐ Обране користувачів</b>\n"]
+        for r in rows:
+            lines.append(
+                f"• <code>{html.escape(str(r['lot_key']))}</code> — {html.escape(str(r['title']))[:60]}\n"
+                f"  Додали ({r['cnt']}): {html.escape(str(r['users'] or '—'))[:120]}"
+            )
+        await _show(callback, "\n".join(lines))
+        return
+
+    if action == "users":
+        rows = await asyncio.to_thread(get_recent_users, 20)
+        await callback.answer()
+        if not rows:
+            await _show(callback, "👥 Відвідувачів поки немає.")
+            return
+        lines = ["<b>👥 Останні відвідувачі</b>\n"]
+        for r in rows:
+            name = f"@{r['username']}" if r.get("username") else (r.get("full_name") or "—")
+            lines.append(f"• {html.escape(str(name))} · <code>{r['user_id']}</code>")
+        await _show(callback, "\n".join(lines))
+        return
+
     await callback.answer()
-    if callback.message:
-        await callback.message.answer(
-            "Отправьте текст рассылки одним сообщением (поддерживается HTML).\n"
-            "Для отмены введите <code>/cancel</code>."
-        )
 
 
-@router.callback_query(F.data == "mgr:close")
-async def cb_manager_close(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
-
-
-@router.message(Command("cancel"))
+@router.message(Command("cancel"), BroadcastStates.waiting_text)
 async def cmd_cancel_broadcast(message: Message, state: FSMContext) -> None:
-    current = await state.get_state()
-    if current is None:
-        return
     await state.clear()
-    await message.answer("Рассылка отменена.")
+    await message.answer("Розсилку скасовано.")
+
+
+async def _send_one(bot: Bot, uid: int, text: str) -> bool:
+    options = LinkPreviewOptions(is_disabled=True)
+    for attempt in range(2):
+        try:
+            await bot.send_message(chat_id=uid, text=text, link_preview_options=options)
+            return True
+        except TelegramRetryAfter as exc:
+            if attempt == 0:
+                await asyncio.sleep(exc.retry_after + 1)
+                continue
+            logger.warning("Broadcast: flood limit for user %s", uid)
+        except Exception as exc:
+            logger.warning("Broadcast failed for user %s: %s", uid, exc)
+        break
+    return False
 
 
 async def _run_broadcast(message: Message, text: str) -> None:
     user_ids = await asyncio.to_thread(get_all_user_ids)
     if not user_ids:
-        await message.answer("В базе пока нет пользователей для рассылки.")
+        await message.answer("У базі поки немає користувачів для розсилки.")
         return
 
-    progress_msg = await message.answer(f"📣 Запускаю рассылку по {len(user_ids)} пользователям...")
-    sent = 0
-    failed = 0
-
+    progress = await message.answer(f"📣 Запускаю розсилку по {len(user_ids)} користувачах...")
+    sent = failed = 0
     for uid in user_ids:
-        try:
-            await message.bot.send_message(chat_id=uid, text=text, disable_web_page_preview=True)
+        if await _send_one(message.bot, uid, text):
             sent += 1
-        except Exception as exc:
+        else:
             failed += 1
-            logger.warning("Broadcast failed for user %s: %s", uid, exc)
         await asyncio.sleep(0.05)
 
     try:
-        await progress_msg.delete()
+        await progress.delete()
     except Exception:
         pass
-
-    await message.answer(
-        f"✅ Рассылка завершена.\n"
-        f"Доставлено: <b>{sent}</b>\n"
-        f"Ошибок: <b>{failed}</b>"
-    )
+    await message.answer(f"✅ Розсилку завершено.\nДоставлено: <b>{sent}</b>\nПомилок: <b>{failed}</b>")
 
 
-@router.message(BroadcastStates.waiting_text)
+@router.message(BroadcastStates.waiting_text, F.text, ~F.text.startswith("/"))
 async def process_broadcast_text(message: Message, state: FSMContext) -> None:
     user = message.from_user
     if not user or not _is_manager(user.id, user.username):
         await state.clear()
         return
-
     text = (message.html_text or message.text or "").strip()
     await state.clear()
     if not text:
-        await message.answer("Пустое сообщение, рассылка отменена.")
+        await message.answer("Порожнє повідомлення, розсилку скасовано.")
         return
-
     await _run_broadcast(message, text)
 
 
@@ -164,12 +208,10 @@ async def process_broadcast_text(message: Message, state: FSMContext) -> None:
 async def cmd_broadcast(message: Message) -> None:
     user = message.from_user
     if not user or not _is_manager(user.id, user.username):
-        await message.answer("⛔ Недостаточно прав.")
+        await message.answer("⛔ Недостатньо прав.")
         return
-
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        await message.answer("Использование: <code>/broadcast Текст сообщения</code>")
+        await message.answer("Використання: <code>/broadcast Текст повідомлення</code>")
         return
-
     await _run_broadcast(message, parts[1].strip())
