@@ -1,4 +1,6 @@
-from urllib.parse import quote
+from typing import Any
+from urllib.parse import quote, quote_plus
+
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -6,281 +8,290 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from config import MANAGER_USERNAME
-from database import is_favorite
+from config import AUCTION_SITES, MANAGER_USERNAME
+from services.calculator import build_bidfax_url
 
-AUCTION_LABELS: dict[str, str] = {
-    "Copart_US": "Copart США 🇺🇸",
-    "IAAI_US": "IAAI США 🇺🇸",
-    "Copart_CA": "Copart Канада 🇨🇦",
-    "IAAI_CA": "IAAI Канада 🇨🇦",
+# ------------------------------------------------------------ кнопки головного меню
+
+BTN_SEARCH = "🚗 Шукати авто"
+BTN_CALC = "🧮 Калькулятор розмитнення"
+BTN_VIN = "🔍 Перевірка VIN / Лоту"
+BTN_FAVS = "⭐ Обране"
+BTN_HOT = "🔥 Гарячі лоти дня"
+BTN_HOW = "ℹ️ Як ми працюємо"
+BTN_MANAGER = "👨‍💼 Зв'язатися з менеджером"
+
+# ------------------------------------------------------------ довідники опцій майстра
+
+CATALOG: dict[str, list[str]] = {
+    "ACURA": ["ILX", "MDX", "RDX", "TLX"],
+    "AUDI": ["A3", "A4", "A6", "Q3", "Q5", "Q7", "Q8", "E-TRON"],
+    "BMW": ["328I", "330I", "530I", "540I", "X1", "X3", "X5", "X7"],
+    "CHEVROLET": ["BOLT EV", "CAMARO", "EQUINOX", "MALIBU", "TAHOE", "TRAVERSE"],
+    "FORD": ["EDGE", "ESCAPE", "EXPLORER", "F-150", "FUSION", "MUSTANG"],
+    "HONDA": ["ACCORD", "CIVIC", "CR-V", "HR-V", "PILOT"],
+    "HYUNDAI": ["ELANTRA", "KONA", "SANTA FE", "SONATA", "TUCSON"],
+    "JEEP": ["CHEROKEE", "COMPASS", "GRAND CHEROKEE", "WRANGLER"],
+    "KIA": ["FORTE", "K5", "OPTIMA", "SORENTO", "SPORTAGE"],
+    "LEXUS": ["CT", "ES", "GX", "NX", "RX"],
+    "MAZDA": ["CX-30", "CX-5", "CX-9", "MAZDA3", "MAZDA6"],
+    "MERCEDES-BENZ": ["C 300", "E 350", "GLA 250", "GLC 300", "GLE 350"],
+    "NISSAN": ["ALTIMA", "KICKS", "PATHFINDER", "ROGUE", "SENTRA"],
+    "SUBARU": ["CROSSTREK", "FORESTER", "OUTBACK", "WRX"],
+    "TESLA": ["MODEL 3", "MODEL S", "MODEL X", "MODEL Y"],
+    "TOYOTA": ["C-HR", "CAMRY", "COROLLA", "HIGHLANDER", "PRIUS", "RAV4", "TACOMA", "TUNDRA"],
+    "VOLKSWAGEN": ["ATLAS", "GOLF", "ID.4", "JETTA", "PASSAT", "TIGUAN"],
+    "VOLVO": ["S60", "XC40", "XC60", "XC90"],
 }
 
-SALE_WINDOW_LABELS: dict[str, str] = {
-    "ANY": "Будь-коли",
-    "TODAY": "Сьогодні",
-    "TOMORROW": "Завтра",
-    "3DAYS": "Найближчі 3 дні",
-    "BUY_NOW": "Buy Now (купити зараз)",
+YEARS_LIST = [f"{y}+" for y in range(2016, 2026)]
+
+FUEL_OPTIONS = {"gas": "⛽ Бензин", "ev": "⚡ Електро", "ANY": "Будь-яке"}
+VOLUME_OPTIONS = {"15": "1.5 л", "20": "2.0 л", "25": "2.5 л", "30": "3.0+ л", "ANY": "Будь-який"}
+DRIVE_OPTIONS = {
+    "FWD": "Передній (FWD)",
+    "RWD": "Задній (RWD)",
+    "AWD": "Повний (AWD/4WD)",
+    "ANY": "Будь-який",
+}
+TRANS_OPTIONS = {"AT": "Автомат", "MT": "Механіка", "ANY": "Будь-яка"}
+MILEAGE_OPTIONS = {
+    "50000": "До 50 тис. миль",
+    "100000": "До 100 тис. миль",
+    "150000": "До 150 тис. миль",
+    "ANY": "Будь-який",
+}
+DAY_OPTIONS = {
+    "today": "Сьогодні",
+    "tomorrow": "Завтра",
+    "3days": "Найближчі 3 дні",
+    "ANY": "Будь-який",
+}
+BUDGET_OPTIONS = {
+    "10000": "До 10 000 $",
+    "15000": "До 15 000 $",
+    "25000": "До 25 000 $",
+    "ANY": "Будь-який бюджет",
 }
 
-MENU_BUTTON_TEXTS: set[str] = {
-    "🔍 Підбір авто",
-    "🚗 Шукати авто",
-    "🔍 Підібрати авто",
-    "🧮 Калькулятор",
-    "🧮 Калькулятор розмитнення",
-    "🔍 Перевірка VIN / Лоту",
-    "🔥 Гарячі лоти дня",
-    "ℹ️ Як ми працюємо",
-    "⭐ Обране",
-    "👨‍💼 Менеджер",
-    "👨‍💼 Залишити заявку",
-    "👨‍💼 Зв'язатися з менеджером",
+# Поле callback -> {значення: підпис}. Використовується для валідації та підсумку.
+OPTION_LABELS: dict[str, dict[str, str]] = {
+    "site": {k: v["label"] for k, v in AUCTION_SITES.items()},
+    "fuel": FUEL_OPTIONS,
+    "vol": VOLUME_OPTIONS,
+    "drive": DRIVE_OPTIONS,
+    "trans": TRANS_OPTIONS,
+    "mile": MILEAGE_OPTIONS,
+    "day": DAY_OPTIONS,
+    "bn": BUDGET_OPTIONS,
 }
 
-MODELS_BY_BRAND: dict[str, list[str]] = {
-    "TESLA": ["MODEL 3", "MODEL Y", "MODEL S", "MODEL X"],
-    "KIA": ["K5", "SPORTAGE", "FORTE", "SORENTO"],
-    "HYUNDAI": ["ELANTRA", "TUCSON", "SONATA", "SANTA FE"],
-    "BMW": ["X5", "X3", "330I", "530I"],
-    "AUDI": ["Q5", "A4", "Q7", "A6"],
-    "FORD": ["ESCAPE", "FUSION", "MUSTANG", "EXPLORER"],
-    "TOYOTA": ["CAMRY", "RAV4", "COROLLA", "HIGHLANDER"],
-    "HONDA": ["CIVIC", "CR-V", "ACCORD", "PILOT"],
-    "NISSAN": ["T33", "ROGUE", "SENTRA", "ALTIMA"],
-    "VOLKSWAGEN": ["TIGUAN", "JETTA", "PASSAT", "ATLAS"],
-}
 
+# ------------------------------------------------------------ допоміжні функції
+
+def _btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def _chunk(items: list[tuple[str, str]], cols: int) -> list[list[InlineKeyboardButton]]:
+    return [[_btn(label, data) for label, data in items[i : i + cols]] for i in range(0, len(items), cols)]
+
+
+def _with_back(rows: list[list[InlineKeyboardButton]], step: str) -> InlineKeyboardMarkup:
+    rows.append([_btn("⬅️ Назад", f"wiz:back:{step}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _options_kb(field: str, step: str, options: dict[str, str], cols: int) -> InlineKeyboardMarkup:
+    items = [(label, f"wiz:pick:{field}:{value}") for value, label in options.items() if value != "ANY"]
+    rows = _chunk(items, cols)
+    if "ANY" in options:
+        rows.append([_btn(options["ANY"], f"wiz:pick:{field}:ANY")])
+    return _with_back(rows, step)
+
+
+def manager_url(text: str) -> str:
+    base = f"https://t.me/{MANAGER_USERNAME}" if MANAGER_USERNAME else "https://t.me/"
+    return f"{base}?text={quote(text, safe='')}"
+
+
+def lot_lead_text(lot: dict[str, Any]) -> str:
+    number = str(lot.get("lot_number") or "").strip()
+    title = str(lot.get("title") or "").strip() or "авто"
+    auction = str(lot.get("auction") or "").strip()
+    currency = str(lot.get("currency") or "USD")
+    try:
+        price = int(lot.get("price") or lot.get("bid") or lot.get("buy_now") or 0)
+    except (TypeError, ValueError):
+        price = 0
+    details = [title]
+    if auction:
+        details.append(auction)
+    if price > 0:
+        details.append(f"ставка {price} {currency}")
+    return f"Вітаю! Цікавить лот {number} ({', '.join(details)})."
+
+
+def request_lead_text(car_label: str, site_label: str) -> str:
+    return f"Вітаю! Заявка з бота AutoShineImport: {car_label} ({site_label})"
+
+
+def vin_lead_text(vin: str) -> str:
+    return f"Вітаю! Заявка з бота AutoShineImport: перевірка VIN {vin}"
+
+
+GENERAL_LEAD_TEXT = "Вітаю! Хочу проконсультуватися щодо підбору та пригону авто з США/Канади."
+
+
+# ------------------------------------------------------------ головне меню
 
 def main_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [
-                KeyboardButton(text="🚗 Шукати авто"),
-                KeyboardButton(text="🧮 Калькулятор розмитнення"),
-            ],
-            [
-                KeyboardButton(text="🔍 Перевірка VIN / Лоту"),
-                KeyboardButton(text="⭐ Обране"),
-            ],
-            [
-                KeyboardButton(text="🔥 Гарячі лоти дня"),
-                KeyboardButton(text="ℹ️ Як ми працюємо"),
-            ],
-            [
-                KeyboardButton(text="👨‍💼 Зв'язатися з менеджером"),
-            ],
-        ],
         resize_keyboard=True,
+        keyboard=[
+            [KeyboardButton(text=BTN_SEARCH), KeyboardButton(text=BTN_CALC)],
+            [KeyboardButton(text=BTN_VIN), KeyboardButton(text=BTN_FAVS)],
+            [KeyboardButton(text=BTN_HOT), KeyboardButton(text=BTN_HOW)],
+            [KeyboardButton(text=BTN_MANAGER)],
+        ],
     )
 
 
-def main_menu_keyboard() -> ReplyKeyboardMarkup:
-    return main_menu_kb()
+# ------------------------------------------------------------ кроки майстра
 
-
-def auction_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🇺🇸 Copart США", callback_data="f_auc:Copart_US"),
-                InlineKeyboardButton(text="🇺🇸 IAAI США", callback_data="f_auc:IAAI_US"),
-            ],
-            [
-                InlineKeyboardButton(text="🇨🇦 Copart Канада", callback_data="f_auc:Copart_CA"),
-                InlineKeyboardButton(text="🇨🇦 IAAI Канада", callback_data="f_auc:IAAI_CA"),
-            ],
-        ]
-    )
-
-
-def brands_kb() -> InlineKeyboardMarkup:
-    brands = list(MODELS_BY_BRAND.keys())
-    rows: list[list[InlineKeyboardButton]] = []
-    for i in range(0, len(brands), 2):
-        row = [InlineKeyboardButton(text=b, callback_data=f"f_brand:{b}") for b in brands[i : i + 2]]
-        rows.append(row)
-    rows.append([InlineKeyboardButton(text="⬅️ Назад до аукціону", callback_data="restart_search")])
+def site_kb() -> InlineKeyboardMarkup:
+    keys = list(AUCTION_SITES.keys())
+    rows = [
+        [_btn(AUCTION_SITES[k]["label"], f"wiz:pick:site:{k}") for k in keys[i : i + 2]]
+        for i in range(0, len(keys), 2)
+    ]
+    rows.append([_btn("🕒 Попередні пошуки", "wiz:history")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def models_kb(brand: str) -> InlineKeyboardMarkup:
-    models = MODELS_BY_BRAND.get((brand or "").upper(), [])
-    rows: list[list[InlineKeyboardButton]] = []
-    for i in range(0, len(models), 2):
-        row = [InlineKeyboardButton(text=m, callback_data=f"f_model:{m}") for m in models[i : i + 2]]
-        rows.append(row)
-    rows.append([InlineKeyboardButton(text="⬅️ Назад до марок", callback_data="back_to_brand")])
-    rows.append([InlineKeyboardButton(text="Будь-яка модель", callback_data="f_model:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+def makes_kb() -> InlineKeyboardMarkup:
+    rows = _chunk([(m, f"wiz:pick:make:{m}") for m in sorted(CATALOG)], 3)
+    rows.append([_btn("Будь-яка марка", "wiz:pick:make:ANY")])
+    return _with_back(rows, "make")
+
+
+def models_kb(make: str) -> InlineKeyboardMarkup:
+    models = list(dict.fromkeys(CATALOG.get((make or "").upper(), [])))
+    rows = _chunk([(m, f"wiz:pick:model:{m}") for m in models], 3)
+    rows.append([_btn("Будь-яка модель", "wiz:pick:model:ANY")])
+    return _with_back(rows, "model")
 
 
 def years_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="2024+", callback_data="f_year:2024+"),
-                InlineKeyboardButton(text="2022+", callback_data="f_year:2022+"),
-            ],
-            [
-                InlineKeyboardButton(text="2020+", callback_data="f_year:2020+"),
-                InlineKeyboardButton(text="2018+", callback_data="f_year:2018+"),
-            ],
-            [InlineKeyboardButton(text="Будь-який рік", callback_data="f_year:ANY")],
-        ]
-    )
+    rows = _chunk([(y, f"wiz:pick:year:{y}") for y in YEARS_LIST], 5)
+    rows.append([_btn("Будь-який рік", "wiz:pick:year:ANY")])
+    return _with_back(rows, "year")
 
 
-def sale_window_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🔥 Сьогодні", callback_data="f_win:TODAY"),
-                InlineKeyboardButton(text="📅 Завтра", callback_data="f_win:TOMORROW"),
-            ],
-            [
-                InlineKeyboardButton(text="⏳ Найближчі 3 дні", callback_data="f_win:3DAYS"),
-                InlineKeyboardButton(text="⚡ Buy Now", callback_data="f_win:BUY_NOW"),
-            ],
-            [InlineKeyboardButton(text="Будь-коли", callback_data="f_win:ANY")],
-        ]
-    )
+def fuel_kb() -> InlineKeyboardMarkup:
+    return _options_kb("fuel", "fuel", FUEL_OPTIONS, 2)
 
 
-def engine_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="1.5 л", callback_data="f_eng:1.5"),
-                InlineKeyboardButton(text="2.0 л", callback_data="f_eng:2.0"),
-            ],
-            [
-                InlineKeyboardButton(text="3.0 л", callback_data="f_eng:3.0"),
-                InlineKeyboardButton(text="⚡ Електро", callback_data="f_eng:ELECTRIC"),
-            ],
-            [InlineKeyboardButton(text="Будь-який", callback_data="f_eng:ANY")],
-        ]
-    )
+def volume_kb() -> InlineKeyboardMarkup:
+    return _options_kb("vol", "volume", VOLUME_OPTIONS, 2)
 
 
 def drive_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="FWD (передній)", callback_data="f_drv:FWD"),
-                InlineKeyboardButton(text="RWD (задній)", callback_data="f_drv:RWD"),
-            ],
-            [
-                InlineKeyboardButton(text="AWD (повний)", callback_data="f_drv:AWD"),
-            ],
-            [InlineKeyboardButton(text="Будь-який", callback_data="f_drv:ANY")],
-        ]
-    )
+    return _options_kb("drive", "drive", DRIVE_OPTIONS, 1)
+
+
+def trans_kb() -> InlineKeyboardMarkup:
+    return _options_kb("trans", "trans", TRANS_OPTIONS, 2)
 
 
 def mileage_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="до 30 000 миль", callback_data="f_mil:30000"),
-                InlineKeyboardButton(text="до 60 000 миль", callback_data="f_mil:60000"),
-            ],
-            [
-                InlineKeyboardButton(text="до 90 000 миль", callback_data="f_mil:90000"),
-            ],
-            [InlineKeyboardButton(text="Будь-який", callback_data="f_mil:ANY")],
-        ]
-    )
+    return _options_kb("mile", "mile", MILEAGE_OPTIONS, 1)
 
 
-def price_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="до 8 000", callback_data="f_prc:8000"),
-                InlineKeyboardButton(text="до 12 000", callback_data="f_prc:12000"),
-            ],
-            [
-                InlineKeyboardButton(text="до 18 000", callback_data="f_prc:18000"),
-                InlineKeyboardButton(text="до 25 000", callback_data="f_prc:25000"),
-            ],
-            [InlineKeyboardButton(text="Будь-яка", callback_data="f_prc:ANY")],
-        ]
-    )
+def day_kb() -> InlineKeyboardMarkup:
+    return _options_kb("day", "day", DAY_OPTIONS, 1)
 
 
-def lot_buttons_kb(
-    lot: dict,
-    bidfax_url: str | None = None,
-    user_id: int | None = None,
-) -> InlineKeyboardMarkup:
-    lot_num = str(lot.get("lot_number") or "").strip()
-    auction_url = (lot.get("url") or "").strip() or "https://www.copart.com/"
+def budget_kb() -> InlineKeyboardMarkup:
+    return _options_kb("bn", "budget", BUDGET_OPTIONS, 1)
 
-    title = str(lot.get("title") or "").strip()
-    year = lot.get("year")
-    bf_query = f"{year} {title}".strip() if year and title else title
-    bidfax_link = bidfax_url or f"https://bidfax.info/?s={bf_query.replace(' ', '+')}"
 
-    saved = bool(user_id and lot_num and is_favorite(user_id, lot_num))
-    fav_btn = InlineKeyboardButton(
-        text="В обраному" if saved else "⭐ В обране",
-        callback_data=f"fav:{lot_num}",
-    )
+# ------------------------------------------------------------ результати пошуку
 
-    rows = [
-        [
-            InlineKeyboardButton(text="🌐 На аукціоні ↗", url=auction_url),
-            InlineKeyboardButton(text="📊 Bidfax (продажі) ↗", url=bidfax_link),
-        ],
-        [
-            fav_btn,
-            InlineKeyboardButton(text="🧮 Розрахунок під ключ", callback_data=f"calc_lot:{lot_num}"),
-        ],
+def build_search_url(filters: dict[str, Any]) -> str:
+    site = AUCTION_SITES.get(str(filters.get("site")), AUCTION_SITES["copart_us"])
+    parts = [
+        str(filters.get(k) or "")
+        for k in ("make", "model")
+        if str(filters.get(k) or "ANY") != "ANY"
     ]
+    year = str(filters.get("year") or "ANY")
+    if year != "ANY":
+        parts.append(year.rstrip("+"))
+    return f"{site['search_url']}{quote_plus(' '.join(parts) if parts else 'auto')}"
+
+
+def search_result_kb(
+    search_url: str,
+    site_label: str,
+    car_label: str,
+    found: bool,
+) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=f"🌐 Всі лоти на {site_label} ↗", url=search_url)],
+        [InlineKeyboardButton(text="📊 Історія цін на Bidfax ↗", url=f"https://en.bidfax.info/?search={quote_plus(car_label)}")],
+    ]
+    if found:
+        rows.append([_btn("⭐ Зберегти запит в обране", "fav:save_filter")])
+    rows.append(
+        [InlineKeyboardButton(text="📝 Залишити заявку менеджеру ↗", url=manager_url(request_lead_text(car_label, site_label)))]
+    )
+    rows.append([_btn("🔄 Новий пошук", "wiz:restart")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_lot_keyboard(
-    user_id: int,
-    lot: dict,
-    bidfax_url: str | None = None,
-) -> InlineKeyboardMarkup:
-    return lot_buttons_kb(lot=lot, bidfax_url=bidfax_url, user_id=user_id)
+# ------------------------------------------------------------ картка лоту
 
-
-def lead_manager_kb(context_note: str = "") -> InlineKeyboardMarkup:
-    msg = (
-        f"Вітаю! Цікавить підбір/розрахунок авто: {context_note}"
-        if context_note
-        else "Вітаю! Хочу проконсультуватися щодо підбору та пригону авто з США/Канади."
+def lot_card_kb(lot: dict[str, Any], saved: bool = False) -> InlineKeyboardMarkup:
+    lot_no = str(lot.get("lot_number") or "").strip()
+    site = AUCTION_SITES.get(str(lot.get("site_key")), AUCTION_SITES["copart_us"])
+    auction_url = str(lot.get("url") or "").strip() or (
+        f"{site['lot_url']}{lot_no}" if lot_no else site["search_url"]
     )
-    mgr_url = f"https://t.me/{MANAGER_USERNAME}?text={quote(msg)}" if MANAGER_USERNAME else "https://t.me/"
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="🌐 На аукціоні ↗", url=auction_url),
+            InlineKeyboardButton(text="📊 Bidfax (продажі) ↗", url=build_bidfax_url(lot)),
+        ]
+    ]
+    if lot_no:
+        fav = _btn("✅ В обраному (прибрати)", f"fav:rm:{lot_no}") if saved else _btn("⭐ В обране", f"fav:add:{lot_no}")
+        rows.append([fav, _btn("🧮 Розрахунок під ключ", f"calc:lot:{lot_no}")])
+    rows.append([InlineKeyboardButton(text="✍️ Написати менеджеру ↗", url=manager_url(lot_lead_text(lot)))])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ------------------------------------------------------------ менеджер / помилки
+
+def lead_manager_kb(text: str = GENERAL_LEAD_TEXT, label: str = "✍️ Написати менеджеру ↗") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, url=manager_url(text))]])
+
+
+def lot_not_found_kb(lot_key: str, domain: str = "copart.com") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📝 Залишити заявку менеджеру ↗", url=mgr_url)],
+            [InlineKeyboardButton(text="🌐 Copart ↗", url=f"https://www.{domain}/lot/{lot_key}")],
+            [InlineKeyboardButton(text="📊 Bidfax ↗", url=f"https://en.bidfax.info/?search={quote_plus(lot_key)}")],
+            [InlineKeyboardButton(text="✍️ Написати менеджеру ↗", url=manager_url(f"Вітаю! Цікавить лот {lot_key} (Copart)."))],
         ]
     )
 
 
-def not_found_kb(summary: str = "") -> InlineKeyboardMarkup:
-    msg = f"Вітаю! Не знайшло лотів по запиту: {summary}. Допоможіть підібрати варіанти."
-    mgr_url = f"https://t.me/{MANAGER_USERNAME}?text={quote(msg)}" if MANAGER_USERNAME else "https://t.me/"
+def vin_kb(vin: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📝 Залишити заявку менеджеру ↗", url=mgr_url)],
-            [InlineKeyboardButton(text="🔄 Новий пошук", callback_data="restart_search")],
-        ]
-    )
-
-
-def build_admin_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="⭐ Избранное и кто взял", callback_data="adm:favs")],
-            [InlineKeyboardButton(text="👥 Посетители бота", callback_data="adm:users")],
-            [InlineKeyboardButton(text="📢 Сделать рассылку всем", callback_data="adm:broadcast")],
-            [InlineKeyboardButton(text="🔄 Обновить статистику", callback_data="adm:refresh")],
+            [InlineKeyboardButton(text="📊 Історія на Bidfax ↗", url=f"https://en.bidfax.info/?search={quote_plus(vin)}")],
+            [InlineKeyboardButton(text="✍️ Написати менеджеру ↗", url=manager_url(vin_lead_text(vin)))],
         ]
     )
