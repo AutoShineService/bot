@@ -427,7 +427,7 @@ async def _find_and_send(
 
     for lot in final:
         try:
-            await send_lot_card(message, lot, user_id)
+            await send_lot_card(message, lot, user_id, album=True)
         except Exception:
             logger.exception("Не вдалося надіслати картку лоту %s", lot.get("lot_number"))
     return len(final), meta
