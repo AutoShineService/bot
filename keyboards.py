@@ -238,13 +238,13 @@ def search_result_kb(
     found: bool,
 ) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text=f"🌐 Всі лоти на {site_label} ↗", url=search_url)],
-        [InlineKeyboardButton(text="📊 Історія цін на Bidfax ↗", url=f"https://en.bidfax.info/?search={quote_plus(car_label)}")],
+        [InlineKeyboardButton(text=f"🌐 Відкрити {site_label} ↗", url=search_url)],
+        [InlineKeyboardButton(text="📊 Ціни на Bidfax ↗", url=f"https://en.bidfax.info/?search={quote_plus(car_label)}")],
     ]
     if found:
-        rows.append([_btn("⭐ Зберегти запит в обране", "fav:save_filter")])
+        rows.append([_btn("⭐ Зберегти запит", "fav:save_filter")])
     rows.append(
-        [InlineKeyboardButton(text="📝 Залишити заявку менеджеру ↗", url=manager_url(request_lead_text(car_label, site_label)))]
+        [InlineKeyboardButton(text="✍️ Заявка менеджеру ↗", url=manager_url(request_lead_text(car_label, site_label)))]
     )
     rows.append([_btn("🔄 Новий пошук", "wiz:restart")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -261,14 +261,14 @@ def lot_card_kb(lot: dict[str, Any], saved: bool = False) -> InlineKeyboardMarku
 
     rows: list[list[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton(text="🌐 На аукціоні ↗", url=auction_url),
-            InlineKeyboardButton(text="📊 Bidfax (продажі) ↗", url=build_bidfax_url(lot)),
+            InlineKeyboardButton(text="🌐 Аукціон ↗", url=auction_url),
+            InlineKeyboardButton(text="📊 Bidfax ↗", url=build_bidfax_url(lot)),
         ]
     ]
     if lot_no:
-        fav = _btn("✅ В обраному (прибрати)", f"fav:rm:{lot_no}") if saved else _btn("⭐ В обране", f"fav:add:{lot_no}")
-        rows.append([fav, _btn("🧮 Розрахунок під ключ", f"calc:lot:{lot_no}")])
-    rows.append([InlineKeyboardButton(text="✍️ Написати менеджеру ↗", url=manager_url(lot_lead_text(lot)))])
+        fav = _btn("✅ В обраному", f"fav:rm:{lot_no}") if saved else _btn("⭐ В обране", f"fav:add:{lot_no}")
+        rows.append([fav, _btn("🧮 Під ключ", f"calc:lot:{lot_no}")])
+    rows.append([InlineKeyboardButton(text="✍️ Менеджеру ↗", url=manager_url(lot_lead_text(lot)))])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
