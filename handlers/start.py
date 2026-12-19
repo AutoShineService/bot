@@ -1,8 +1,10 @@
 import asyncio
 import json
+import re
 import sqlite3
 from urllib.parse import quote_plus
 
+import httpx
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
@@ -16,13 +18,25 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
 )
+from bs4 import BeautifulSoup
 
 from database import _DB_LOCK, _get_conn, add_watch, get_lot_by_number, list_watches, remove_watch, upsert_user
-from handlers.search import parser, send_lot_card
+from handlers.search import send_lot_card
 
 router = Router(name="start")
 
 MANAGER_TG = "AutoShine_service"
+VIN_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b", re.IGNORECASE)
+LOT_NUM_RE = re.compile(r"\b(\d{6,10})\b")
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 AUCTION_SITES: list[tuple[str, str, str]] = [
     ("🇺🇸 Copart США", "copart_us", "https://www.copart.com/lotSearchResults/?free=true&query="),
@@ -30,6 +44,13 @@ AUCTION_SITES: list[tuple[str, str, str]] = [
     ("🇨🇦 Copart Канада", "copart_ca", "https://www.copart.ca/lotSearchResults/?free=true&query="),
     ("🇨🇦 IAAI Канада", "iaai_ca", "https://ca.iaai.com/Search?q="),
 ]
+
+SITE_DOMAIN = {
+    "copart_us": "www.copart.com",
+    "copart_ca": "www.copart.ca",
+    "iaai_us": "www.iaai.com",
+    "iaai_ca": "ca.iaai.com",
+}
 
 CATALOG: dict[str, list[str]] = {
     "ACURA": ["ILX", "MDX", "RDX", "TLX"],
@@ -100,7 +121,7 @@ def manager_direct_url(text: str) -> str:
     return f"https://t.me/{MANAGER_TG}?text={quote_plus(text)}"
 
 
-def _ensure_favorites_table(conn: sqlite3.Connection) -> None:
+def _ensure_tables(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS favorites (
@@ -114,12 +135,43 @@ def _ensure_favorites_table(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS lot_cache (
+            lot_number TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+def _save_lot_cache_sync(lot: dict) -> None:
+    lot_no = str(lot.get("lot_number") or "").strip()
+    if not lot_no:
+        return
+    try:
+        with _DB_LOCK:
+            with _get_conn() as conn:
+                _ensure_tables(conn)
+                conn.execute(
+                    """
+                    INSERT INTO lot_cache (lot_number, payload_json)
+                    VALUES (?, ?)
+                    ON CONFLICT(lot_number) DO UPDATE SET
+                        payload_json = excluded.payload_json,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (lot_no, json.dumps(lot, ensure_ascii=False)),
+                )
+    except sqlite3.Error:
+        pass
 
 
 def _save_favorite_sync(user_id: int, lot_key: str, title: str, payload: dict) -> None:
     with _DB_LOCK:
         with _get_conn() as conn:
-            _ensure_favorites_table(conn)
+            _ensure_tables(conn)
             conn.execute(
                 """
                 INSERT INTO favorites (user_id, lot_key, title, payload_json)
@@ -135,7 +187,7 @@ def _save_favorite_sync(user_id: int, lot_key: str, title: str, payload: dict) -
 def _list_favorites_sync(user_id: int) -> list[tuple[int, str, str, dict]]:
     with _DB_LOCK:
         with _get_conn() as conn:
-            _ensure_favorites_table(conn)
+            _ensure_tables(conn)
             rows = conn.execute(
                 "SELECT id, lot_key, title, payload_json FROM favorites WHERE user_id = ? ORDER BY id DESC LIMIT 20",
                 (user_id,),
@@ -153,16 +205,179 @@ def _list_favorites_sync(user_id: int) -> list[tuple[int, str, str, dict]]:
 def _remove_favorite_sync(fav_id: int, user_id: int) -> bool:
     with _DB_LOCK:
         with _get_conn() as conn:
-            _ensure_favorites_table(conn)
+            _ensure_tables(conn)
             cur = conn.execute("DELETE FROM favorites WHERE id = ? AND user_id = ?", (fav_id, user_id))
             return cur.rowcount > 0
 
+
+# ---------- ЖИВОЙ ПАРСИНГ ЛОТА / VIN / ПОИСКА ПО 4 ПЛОЩАДКАМ ----------
+
+async def _fetch_og_image(client: httpx.AsyncClient, url: str) -> str | None:
+    try:
+        resp = await client.get(url, headers=HEADERS, follow_redirects=True, timeout=6.0)
+        if resp.status_code != 200:
+            return None
+        soup = BeautifulSoup(resp.text, "html.parser")
+        og = soup.find("meta", property="og:image")
+        if og and og.get("content") and str(og["content"]).startswith("http"):
+            return str(og["content"])
+        for img in soup.find_all("img"):
+            src = img.get("src") or img.get("data-src") or ""
+            if isinstance(src, str) and src.startswith("http") and any(
+                k in src.lower() for k in ("copart", "iaai", "cs.copart", "bidfax", "images")
+            ):
+                return src
+    except Exception:
+        return None
+    return None
+
+
+async def _fetch_copart_lot_live(lot_id: str, domain: str = "www.copart.com") -> dict | None:
+    site_label = "🇨🇦 Copart Канада" if "copart.ca" in domain else "🇺🇸 Copart США"
+    api_url = f"https://{domain}/public/data/lotdetails/solr/{lot_id}"
+    page_url = f"https://{domain}/lot/{lot_id}"
+
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+        try:
+            resp = await client.get(api_url, headers=HEADERS)
+            if resp.status_code == 200 and "application/json" in resp.headers.get("content-type", ""):
+                payload = resp.json()
+                ld = (payload.get("data") or {}).get("lotDetails") or {}
+                if ld:
+                    yr = ld.get("lcy") or ""
+                    mk = ld.get("mkn") or ""
+                    md = ld.get("lm") or ""
+                    trim = ld.get("ltrim") or ""
+                    title = " ".join(str(x) for x in (yr, mk, md, trim) if x).strip() or f"Лот {lot_id}"
+                    img = ld.get("tims") or ""
+                    if isinstance(img, str) and img.startswith("http"):
+                        # Убираем _thb чтобы получить полноразмерное фото
+                        img = img.replace("_thb.jpg", "_ful.jpg").replace("_hrs.jpg", "_ful.jpg")
+                    else:
+                        img = await _fetch_og_image(client, page_url) or ""
+
+                    odo = ld.get("orr")
+                    odo_str = f"{int(odo):,} миль (~{int(odo * 1.609):,} км)".replace(",", " ") if odo else "—"
+                    return {
+                        "lot_number": str(ld.get("ln") or lot_id),
+                        "title": title,
+                        "auction": site_label,
+                        "bid": int(ld.get("hb") or ld.get("rc") or 0),
+                        "buy_now": int(ld.get("bnp") or 0),
+                        "odometer": odo_str,
+                        "engine": str(ld.get("egn") or ld.get("ft") or "—"),
+                        "drive": str(ld.get("drv") or ""),
+                        "damage": str(ld.get("dd") or "—"),
+                        "condition": str(ld.get("lcd") or "✅ Заводиться і їде (Run & Drive)"),
+                        "location": str(ld.get("yn") or "—"),
+                        "vin": str(ld.get("fv") or "—"),
+                        "sale_status": str(ld.get("ad") or ld.get("ss") or "—"),
+                        "url": page_url,
+                        "image_url": img or None,
+                    }
+        except Exception:
+            pass
+
+        # Резерв: пробуем вытянуть фото/заголовок со страницы лота или Bidfax
+        img = await _fetch_og_image(client, page_url)
+        if not img:
+            img = await _fetch_og_image(client, f"https://en.bidfax.info/?search={quote_plus(lot_id)}")
+        if img:
+            return {
+                "lot_number": lot_id,
+                "title": f"Лот {lot_id}",
+                "auction": site_label,
+                "url": page_url,
+                "image_url": img,
+            }
+    return None
+
+
+async def _search_copart_live(site_key: str, make: str, model: str, year: str, limit: int = 4) -> list[dict]:
+    domain = SITE_DOMAIN.get(site_key, "www.copart.com")
+    site_label = next((label for label, k, _ in AUCTION_SITES if k == site_key), "🇺🇸 Copart США")
+    if "copart" not in domain:
+        return []
+
+    parts = [p for p in ("" if make == "ANY" else make, "" if model == "ANY" else model) if p]
+    query = " ".join(parts).strip() or "SUV"
+    search_api = f"https://{domain}/public/lots/search"
+
+    results: list[dict] = []
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+        try:
+            body = {"query": [query], "size": limit * 2, "start": 0, "watchListOnly": False}
+            resp = await client.post(
+                search_api,
+                json=body,
+                headers={**HEADERS, "Content-Type": "application/json", "Origin": f"https://{domain}"},
+            )
+            if resp.status_code == 200 and "application/json" in resp.headers.get("content-type", ""):
+                items = ((resp.json().get("data") or {}).get("results") or {}).get("content") or []
+                min_year = int(year.rstrip("+")) if year and year != "ANY" and year.rstrip("+").isdigit() else None
+                for it in items:
+                    ln = str(it.get("ln") or "")
+                    if not ln:
+                        continue
+                    lcy = it.get("lcy")
+                    if min_year and str(lcy).isdigit() and int(lcy) < min_year:
+                        continue
+                    title = " ".join(str(x) for x in (lcy, it.get("mkn"), it.get("lm"), it.get("ltrim")) if x).strip()
+                    img = str(it.get("tims") or "")
+                    if img.startswith("http"):
+                        img = img.replace("_thb.jpg", "_ful.jpg").replace("_hrs.jpg", "_ful.jpg")
+                    else:
+                        img = ""
+                    odo = it.get("orr")
+                    odo_str = f"{int(odo):,} миль (~{int(odo * 1.609):,} км)".replace(",", " ") if odo else "—"
+                    lot_dict = {
+                        "lot_number": ln,
+                        "title": title or f"Лот {ln}",
+                        "auction": site_label,
+                        "bid": int(it.get("hb") or it.get("rc") or 0),
+                        "buy_now": int(it.get("bnp") or 0),
+                        "odometer": odo_str,
+                        "engine": str(it.get("egn") or it.get("ft") or "—"),
+                        "drive": str(it.get("drv") or ""),
+                        "damage": str(it.get("dd") or "—"),
+                        "condition": str(it.get("lcd") or "✅ Заводиться і їде (Run & Drive)"),
+                        "location": str(it.get("yn") or "—"),
+                        "vin": str(it.get("fv") or "—"),
+                        "sale_status": str(it.get("ad") or it.get("ss") or "—"),
+                        "url": f"https://{domain}/lot/{ln}",
+                        "image_url": img or None,
+                    }
+                    results.append(lot_dict)
+                    if len(results) >= limit:
+                        break
+        except Exception:
+            pass
+    return results
+
+
+async def _fetch_bidfax_photo(query: str) -> str | None:
+    async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+        return await _fetch_og_image(client, f"https://en.bidfax.info/?search={quote_plus(query)}")
+
+
+def _extract_lot_and_vin(raw: str) -> tuple[str | None, str | None, str]:
+    text = (raw or "").strip()
+    vin_match = VIN_RE.search(text)
+    vin = vin_match.group(0).upper() if vin_match else None
+    lot_match = LOT_NUM_RE.search(text) if not vin else None
+    lot_id = lot_match.group(1) if lot_match else None
+    domain = "www.copart.ca" if "copart.ca" in text.lower() else "www.copart.com"
+    return lot_id, vin, domain
+
+
+# ---------- КЛАВИАТУРЫ С КНОПКОЙ «⬅️ Назад» ----------
 
 def _merged_catalog() -> dict[str, list[str]]:
     merged: dict[str, set[str]] = {make: set(models) for make, models in CATALOG.items()}
     try:
         with _DB_LOCK:
             with _get_conn() as conn:
+                _ensure_tables(conn)
                 rows = conn.execute("SELECT payload_json FROM lot_cache LIMIT 500").fetchall()
         for row in rows:
             try:
@@ -185,6 +400,11 @@ def _chunk(items: list[tuple[str, str]], cols: int) -> list[list[InlineKeyboardB
         [InlineKeyboardButton(text=label, callback_data=data) for label, data in items[i : i + cols]]
         for i in range(0, len(items), cols)
     ]
+
+
+def _with_back(rows: list[list[InlineKeyboardButton]], back_to: str) -> InlineKeyboardMarkup:
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"wiz:back:{back_to}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _edit_step(message: Message, text: str, markup: InlineKeyboardMarkup) -> None:
@@ -217,62 +437,62 @@ def _site_kb() -> InlineKeyboardMarkup:
 
 def _makes_kb() -> InlineKeyboardMarkup:
     makes = sorted(_merged_catalog().keys())
-    return InlineKeyboardMarkup(inline_keyboard=_chunk([(m, f"wiz:make:{m}") for m in makes], 3))
+    return _with_back(_chunk([(m, f"wiz:make:{m}") for m in makes], 3), "site")
 
 
 def _models_kb(make: str) -> InlineKeyboardMarkup:
     models = _merged_catalog().get(make.upper(), [])
     rows = _chunk([(m, f"wiz:model:{m}") for m in models], 3) if models else []
     rows.append([InlineKeyboardButton(text="Будь-яка", callback_data="wiz:model:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return _with_back(rows, "make")
 
 
 def _years_kb() -> InlineKeyboardMarkup:
     rows = _chunk([(y, f"wiz:year:{y}") for y in YEARS_LIST], 5)
     rows.append([InlineKeyboardButton(text="Будь-які", callback_data="wiz:year:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return _with_back(rows, "model")
 
 
 def _fuel_kb() -> InlineKeyboardMarkup:
     rows = _chunk([(f, f"wiz:fuel:{f}") for f in FUEL_OPTIONS], 2)
     rows.append([InlineKeyboardButton(text="Будь-яке", callback_data="wiz:fuel:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return _with_back(rows, "year")
 
 
 def _volume_kb() -> InlineKeyboardMarkup:
     rows = _chunk([(v, f"wiz:vol:{v}") for v in VOLUME_OPTIONS], 2)
     rows.append([InlineKeyboardButton(text="Будь-який", callback_data="wiz:vol:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return _with_back(rows, "fuel")
 
 
 def _drive_kb() -> InlineKeyboardMarkup:
     rows = _chunk([(d, f"wiz:drive:{d}") for d in DRIVE_OPTIONS], 2)
     rows.append([InlineKeyboardButton(text="Будь-який", callback_data="wiz:drive:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return _with_back(rows, "vol")
 
 
 def _trans_kb() -> InlineKeyboardMarkup:
     rows = _chunk([(t, f"wiz:trans:{t}") for t in TRANS_OPTIONS], 2)
     rows.append([InlineKeyboardButton(text="Будь-яка", callback_data="wiz:trans:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return _with_back(rows, "drive")
 
 
 def _mileage_kb() -> InlineKeyboardMarkup:
     rows = _chunk([(m, f"wiz:mile:{m}") for m in MILEAGE_OPTIONS], 3)
     rows.append([InlineKeyboardButton(text="Будь-який", callback_data="wiz:mile:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return _with_back(rows, "trans")
 
 
 def _auction_day_kb() -> InlineKeyboardMarkup:
     rows = _chunk([(label, f"wiz:day:{code}") for label, code in AUCTION_DAYS], 3)
     rows.append([InlineKeyboardButton(text="Будь-який", callback_data="wiz:day:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return _with_back(rows, "mile")
 
 
 def _budget_kb() -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text=label, callback_data=f"wiz:bn:{val}")] for label, val in BUDGET_OPTIONS]
     rows.append([InlineKeyboardButton(text="Будь-який бюджет", callback_data="wiz:bn:ANY")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return _with_back(rows, "day")
 
 
 def _build_filtered_search_url(site_key: str, make: str, model: str, year: str) -> str:
@@ -328,12 +548,25 @@ def _extract_lot_price(payload: dict) -> int:
 
 async def _send_matching_lots(
     message: Message,
+    site_key: str,
     make: str,
     model: str,
     year: str,
     buy_now_max: str,
 ) -> int:
-    """Отправляет до 3+ подходящих карточек из lot_cache с мягким фильтром по бюджету."""
+    # 1) Сначала пробуем живой поиск с площадки и кладём найденное в кэш
+    live_lots = await _search_copart_live(site_key, make, model, year, limit=4)
+    for lot in live_lots:
+        if not lot.get("image_url"):
+            lot["image_url"] = await _fetch_bidfax_photo(lot.get("lot_number") or lot.get("title") or "")
+        await asyncio.to_thread(_save_lot_cache_sync, lot)
+
+    if live_lots:
+        for lot in live_lots[:4]:
+            await send_lot_card(message, lot)
+        return len(live_lots[:4])
+
+    # 2) Фолбэк по локальному lot_cache с мягким фильтром по бюджету
     make_u = "" if make == "ANY" else make.upper()
     model_u = "" if model == "ANY" else model.upper()
     min_year = int(year.rstrip("+")) if year and year != "ANY" and year.rstrip("+").isdigit() else None
@@ -342,13 +575,13 @@ async def _send_matching_lots(
     try:
         with _DB_LOCK:
             with _get_conn() as conn:
+                _ensure_tables(conn)
                 rows = conn.execute("SELECT payload_json FROM lot_cache ORDER BY rowid DESC LIMIT 300").fetchall()
     except sqlite3.Error:
         return 0
 
     exact: list[dict] = []
     relaxed: list[dict] = []
-
     for row in rows:
         try:
             payload = json.loads(row["payload_json"])
@@ -365,25 +598,26 @@ async def _send_matching_lots(
             years_in_title = [int(tok) for tok in title.split() if tok.isdigit() and 1990 <= int(tok) <= 2030]
             if years_in_title and years_in_title[0] < min_year:
                 continue
-
         price = _extract_lot_price(payload)
         if max_price is not None and price > 0 and price <= max_price:
             exact.append(payload)
         else:
             relaxed.append(payload)
 
-    chosen = exact[:3]
-    if len(chosen) < 3:
+    chosen = exact[:4]
+    if len(chosen) < 4:
         for item in relaxed:
             if item not in chosen:
                 chosen.append(item)
-            if len(chosen) >= 3:
+            if len(chosen) >= 4:
                 break
 
     for lot in chosen:
         await send_lot_card(message, lot)
     return len(chosen)
 
+
+# ---------- ОБРАБОТЧИКИ ----------
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
@@ -401,6 +635,43 @@ async def btn_search_car(message: Message, state: FSMContext) -> None:
         "<b>Крок 1/8.</b> Оберіть майданчик (США зверху, Канада знизу):",
         reply_markup=_site_kb(),
     )
+
+
+@router.callback_query(F.data.startswith("wiz:back:"))
+async def cb_wiz_back(callback: CallbackQuery, state: FSMContext) -> None:
+    target = callback.data.split(":", 2)[2]
+    data = await state.get_data()
+    await callback.answer()
+    if not callback.message:
+        return
+
+    if target == "site":
+        await state.set_state(None)
+        await _edit_step(callback.message, "<b>Крок 1/8.</b> Оберіть майданчик (США зверху, Канада знизу):", _site_kb())
+    elif target == "make":
+        await state.set_state(WizardStates.waiting_make_text)
+        await _edit_step(callback.message, "<b>Крок 2/8.</b> Яка марка? Оберіть кнопкою або введіть текстом.", _makes_kb())
+    elif target == "model":
+        make = data.get("make", "")
+        await state.set_state(WizardStates.waiting_model_text)
+        await _edit_step(callback.message, f"<b>Крок 3/8.</b> Модель для <b>{make}</b>:", _models_kb(make))
+    elif target == "year":
+        await state.set_state(WizardStates.waiting_year_text)
+        await _edit_step(callback.message, "<b>Крок 4/8.</b> Роки випуску:", _years_kb())
+    elif target == "fuel":
+        await state.set_state(None)
+        await _edit_step(callback.message, "<b>Крок 5/8.</b> Тип палива:", _fuel_kb())
+    elif target == "vol":
+        await _edit_step(callback.message, "<b>Крок 6/8.</b> Об'єм двигуна:", _volume_kb())
+    elif target == "drive":
+        await _edit_step(callback.message, "<b>Крок 7/8.</b> Привід:", _drive_kb())
+    elif target == "trans":
+        await _edit_step(callback.message, "<b>Крок 8/8.</b> Коробка передач:", _trans_kb())
+    elif target == "mile":
+        await _edit_step(callback.message, "Пробіг до скількох миль?", _mileage_kb())
+    elif target == "day":
+        await state.set_state(None)
+        await _edit_step(callback.message, "На який день аукціон?", _auction_day_kb())
 
 
 @router.callback_query(F.data == "wiz:history")
@@ -585,10 +856,9 @@ async def _finalize_search(
     car_label = f"{make} {'' if model == 'ANY' else model}".strip() or "авто"
 
     if user_id:
-        saved_label = f"{site_label} — {car_label} ({year})"
-        await asyncio.to_thread(add_watch, user_id, saved_label)
+        await asyncio.to_thread(add_watch, user_id, f"{site_label} — {car_label} ({year})")
 
-    sent_count = await _send_matching_lots(message, make, model, year, buy_now_max)
+    sent_count = await _send_matching_lots(message, site_key, make, model, year, buy_now_max)
     search_url = _build_filtered_search_url(site_key, make, model, year)
     bidfax_url = f"https://en.bidfax.info/?search={quote_plus(car_label)}"
     lead_text = f"Вітаю! Заявка з бота AutoShineImport: {car_label} ({site_label})"
@@ -597,12 +867,12 @@ async def _finalize_search(
         status_note = f"Підібрано <b>{sent_count}</b> актуальні варіанти за вашими параметрами."
     elif sent_count > 0:
         status_note = (
-            f"Зараз у швидкій базі доступно <b>{sent_count}</b> авто за цим запитом. "
+            f"Зараз знайдено <b>{sent_count}</b> авто за цим запитом. "
             "Решту актуальних торгів дивіться за кнопкою нижче або залиште заявку менеджеру."
         )
     else:
         status_note = (
-            "За цими параметрами у швидкій базі зараз немає готових карток — "
+            "За цими параметрами аукціон тимчасово обмежив пряму видачу карток — "
             "відкрийте живі торги за кнопкою нижче або передайте запит менеджеру для ручного підбору."
         )
 
@@ -676,6 +946,8 @@ async def cb_fav_del(callback: CallbackQuery) -> None:
         await _edit_step(callback.message, "Видалено з обраного.", InlineKeyboardMarkup(inline_keyboard=[]))
 
 
+# ---------- ПОИСК VIN / ЛОТА ----------
+
 @router.message(F.text == "🔍 Перевірка VIN / Лоту")
 async def btn_check_vin_lot(message: Message, state: FSMContext) -> None:
     await state.set_state(WizardStates.waiting_lot_or_vin)
@@ -685,34 +957,53 @@ async def btn_check_vin_lot(message: Message, state: FSMContext) -> None:
 @router.message(WizardStates.waiting_lot_or_vin)
 async def process_lot_or_vin(message: Message, state: FSMContext) -> None:
     raw = (message.text or "").strip()
-    lot_id, domain = parser.extract_lot_number(raw)
-    vin = parser.extract_vin(raw)
+    lot_id, vin, domain = _extract_lot_and_vin(raw)
     if not lot_id and not vin:
-        await message.answer("Не вдалося розпізнати VIN або номер лоту. Спробуйте ще раз.")
+        await message.answer("Не вдалося розпізнати VIN (17 символів) або номер лоту (6–10 цифр). Спробуйте ще раз.")
         return
     await state.clear()
 
+    wait_msg = await message.answer("🔎 Шукаю інформацію та фото по авто...")
+
     if lot_id:
-        lot = await asyncio.wait_for(parser.fetch_copart_lot(lot_id, domain=domain), timeout=9.0)
+        lot = await asyncio.to_thread(get_lot_by_number, lot_id)
+        if not lot or not lot.get("image_url"):
+            live_lot = await _fetch_copart_lot_live(lot_id, domain=domain)
+            if live_lot:
+                lot = live_lot
+                await asyncio.to_thread(_save_lot_cache_sync, lot)
+
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+
         if lot:
             await send_lot_card(message, lot)
             return
-        site_label = "🇨🇦 Copart Канада" if "copart.ca" in (domain or "") else "🇺🇸 Copart США"
+
+        site_label = "🇨🇦 Copart Канада" if "copart.ca" in domain else "🇺🇸 Copart США"
         lead_text = f"Вітаю! Цікавить лот {lot_id} ({site_label})."
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text=f"🌐 Відкрити на {site_label} ↗", url=f"https://www.{domain}/lot/{lot_id}")],
+                [InlineKeyboardButton(text=f"🌐 Відкрити на {site_label} ↗", url=f"https://{domain}/lot/{lot_id}")],
                 [InlineKeyboardButton(text="📊 Bidfax ↗", url=f"https://en.bidfax.info/?search={lot_id}")],
                 [InlineKeyboardButton(text="⭐ В обране", callback_data=f"fav:add:{lot_id}")],
                 [InlineKeyboardButton(text="✍️ Написати менеджеру ↗", url=manager_direct_url(lead_text))],
             ]
         )
         await message.answer(
-            f"Не вдалося автоматично завантажити фото для лоту <code>{lot_id}</code>. "
-            "Відкрийте його за посиланням або передайте менеджеру:",
+            f"Лот <code>{lot_id}</code> не вдалося завантажити напряму. Відкрийте за посиланням або передайте менеджеру:",
             reply_markup=kb,
         )
         return
+
+    # VIN-код
+    photo_url = await _fetch_bidfax_photo(vin)
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
 
     lead_text = f"Вітаю! Заявка з бота AutoShineImport: перевірка VIN {vin}"
     kb = InlineKeyboardMarkup(
@@ -721,7 +1012,17 @@ async def process_lot_or_vin(message: Message, state: FSMContext) -> None:
             [InlineKeyboardButton(text="✍️ Написати менеджеру ↗", url=manager_direct_url(lead_text))],
         ]
     )
-    await message.answer(f"VIN <code>{vin}</code> готовий до перевірки:", reply_markup=kb)
+    caption = (
+        f"🔑 <b>Перевірка VIN:</b> <code>{vin}</code>\n"
+        "Відкрийте історію продажів та фото на Bidfax або передайте VIN менеджеру для повної перевірки."
+    )
+    if photo_url:
+        try:
+            await message.answer_photo(photo=photo_url, caption=caption, reply_markup=kb)
+            return
+        except Exception:
+            pass
+    await message.answer(caption, reply_markup=kb)
 
 
 @router.message(F.text == "👨‍💼 Зв'язатися з менеджером")
