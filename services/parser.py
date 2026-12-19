@@ -558,16 +558,24 @@ class LotParserService:
         return m.group(0) if m else ""
 
     async def fetch_bidfax_photo(self, query: str) -> str:
+        photos = await self.fetch_bidfax_photos(query, limit=1)
+        return photos[0] if photos else ""
+
+    async def fetch_bidfax_photos(self, query: str, limit: int = 4) -> list[str]:
         html_text = await self._bidfax_page(query)
         if not html_text:
-            return ""
+            return []
         soup = BeautifulSoup(html_text, "html.parser")
+        found: list[str] = []
         for img in soup.find_all("img"):
-            src = str(img.get("src") or img.get("data-src") or "")
+            src = str(img.get("src") or img.get("data-src") or "").strip()
             low = src.lower()
-            if src.startswith("http") and "logo" not in low and any(k in low for k in ("copart", "iaai")):
-                return src
-        return ""
+            if src.startswith("http") and "logo" not in low and any(k in low for k in ("copart", "iaai", "bidfax")):
+                if src not in found:
+                    found.append(src)
+                if len(found) >= limit:
+                    break
+        return found
 
     async def fetch_bidfax_avg(self, lot: dict[str, Any]) -> int | None:
         """Реальна середня за 'Final bid' на сторінці Bidfax. Якщо даних нема — None (нічого не вигадуємо)."""
@@ -598,20 +606,32 @@ class LotParserService:
         return content if content.startswith("http") else ""
 
     async def enrich_lot(self, lot: dict[str, Any]) -> dict[str, Any]:
-        """Добирає фото, повний VIN і середню ціну Bidfax. Безпечно викликати повторно."""
+        """Добирає до 4 фото, повний VIN і середню ціну Bidfax. Безпечно викликати повторно."""
         lot = dict(lot)
         if lot.get("enriched"):
             return lot
         number = str(lot.get("lot_number") or "")
 
         try:
-            if not lot.get("image_url") and lot.get("url"):
+            images = [
+                u for u in [lot.get("image_url"), *(lot.get("images") or [])]
+                if isinstance(u, str) and u.startswith("http")
+            ]
+            images = list(dict.fromkeys(images))
+            if not images and lot.get("url"):
                 image = await self._page_image(str(lot["url"]))
-                if not image and number:
-                    image = await self.fetch_bidfax_photo(number)
                 if image:
-                    lot["image_url"] = image
-                    lot["images"] = [image]
+                    images.append(image)
+            if len(images) < 3 and number:
+                extra = await self.fetch_bidfax_photos(number, limit=4)
+                for u in extra:
+                    if u not in images:
+                        images.append(u)
+                    if len(images) >= 4:
+                        break
+            if images:
+                lot["image_url"] = images[0]
+                lot["images"] = images[:4]
         except Exception:
             logger.debug("enrich photo failed for %s", number, exc_info=True)
 
@@ -640,30 +660,46 @@ class LotParserService:
             self._photo_cache.pop(key, None)
 
     async def fetch_photo_bytes(self, urls: list[str]) -> tuple[bytes, str] | None:
-        candidates = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip().startswith(("http://", "https://"))]
+        loaded = await self.fetch_photos_bytes(urls, limit=1)
+        return loaded[0] if loaded else None
+
+    async def fetch_photos_bytes(self, urls: list[str], limit: int = 4) -> list[tuple[bytes, str]]:
+        candidates = [
+            u.strip()
+            for u in (urls or [])
+            if isinstance(u, str) and u.strip().startswith(("http://", "https://"))
+        ]
+        candidates = list(dict.fromkeys(candidates))[:limit]
         if not candidates:
-            return None
+            return []
 
         now = time.monotonic()
-        for url in candidates[:5]:
+        loaded: list[tuple[bytes, str]] = []
+        missing: list[str] = []
+
+        for url in candidates:
             key = hashlib.sha256(url.encode("utf-8")).hexdigest()
             cached = self._photo_cache.get(key)
             if cached and now - cached[0] < self.photo_ttl:
-                return cached[1], cached[2]
+                loaded.append((cached[1], cached[2]))
+            else:
+                missing.append(url)
 
-        async with httpx.AsyncClient(timeout=min(self.timeout, 5.5), follow_redirects=True) as client:
-            for url in candidates[:5]:
-                try:
-                    resp = await client.get(url, headers=self._headers(url))
-                except httpx.HTTPError:
-                    continue
-                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 1024:
-                    key = hashlib.sha256(url.encode("utf-8")).hexdigest()
-                    self._photo_cache[key] = (now, resp.content, ctype)
-                    self._prune_photos()
-                    return resp.content, ctype
-        return None
+        if missing:
+            async with httpx.AsyncClient(timeout=min(self.timeout, 5.5), follow_redirects=True) as client:
+                for url in missing:
+                    try:
+                        resp = await client.get(url, headers=self._headers(url))
+                    except httpx.HTTPError:
+                        continue
+                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 1024:
+                        key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+                        self._photo_cache[key] = (now, resp.content, ctype)
+                        self._prune_photos()
+                        loaded.append((resp.content, ctype))
+
+        return loaded[:limit]
 
 
 parser = LotParserService()
