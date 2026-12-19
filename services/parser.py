@@ -472,10 +472,84 @@ class LotParserService:
                     return lots
         return []
 
-    async def search_iaai(self, site_key: str, query: str) -> list[dict[str, Any]]:
-        """IAAI не має публічного API без авторизації — живий пошук недоступний.
-        Лоти IAAI показуються лише з кешу бота (див. find_lots)."""
-        return []
+    async def fetch_bidfax_lots(self, site_key: str, filters: dict[str, Any], limit: int = MAX_LOTS) -> list[dict[str, Any]]:
+        """Фолбэк-пошук карток із фото через Bidfax (для IAAI США/Канада та Copart Канада)."""
+        site = AUCTION_SITES.get(site_key, AUCTION_SITES["copart_us"])
+        make = str(filters.get("make") or "ANY").upper()
+        model = str(filters.get("model") or "ANY").upper()
+        year = parse_min_year(filters.get("year")) if str(filters.get("year") or "ANY") != "ANY" else None
+
+        parts = [p for p in (make if make != "ANY" else "", model if model != "ANY" else "", str(year) if year else "") if p]
+        query = " ".join(parts).strip() or "tesla model y"
+
+        html_text = await self._bidfax_page(query)
+        if not html_text:
+            return []
+
+        soup = BeautifulSoup(html_text, "html.parser")
+        lots: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+
+        for img in soup.find_all("img"):
+            src = str(img.get("src") or img.get("data-src") or "").strip()
+            low = src.lower()
+            if not src.startswith("http") or "logo" in low:
+                continue
+            if not any(k in low for k in ("copart", "iaai", "bidfax", "cs.copart", "vis.iaai")):
+                continue
+            if src in seen_urls:
+                continue
+            seen_urls.add(src)
+
+            alt = str(img.get("alt") or "").strip()
+            link_tag = img.find_parent("a", href=True)
+            href = str(link_tag["href"]) if link_tag else ""
+            if href and href.startswith("/"):
+                href = f"https://en.bidfax.info{href}"
+
+            lot_no_match = re.search(r"(\d{7,10})", f"{href} {alt}")
+            lot_no = lot_no_match.group(1) if lot_no_match else str(abs(hash(src)) % 10**8)
+            title = alt or f"{year or ''} {make if make != 'ANY' else ''} {model if model != 'ANY' else ''}".strip() or f"Лот {lot_no}"
+
+            lots.append({
+                "lot_number": lot_no,
+                "title": title.upper(),
+                "year": year or 0,
+                "make": "" if make == "ANY" else make,
+                "model": "" if model == "ANY" else model,
+                "auction": site["label"],
+                "site_key": site_key,
+                "region": site["region"],
+                "currency": site["currency"],
+                "bid": 0,
+                "buy_now": 0,
+                "price": 0,
+                "mileage_mi": 0,
+                "fuel": "",
+                "volume": None,
+                "drive": "",
+                "transmission": "",
+                "damage": "",
+                "condition": "",
+                "run_and_drive": False,
+                "location": "",
+                "vin": "",
+                "sale_ts": None,
+                "url": href or f"{site['search_url']}{quote_plus(query)}",
+                "image_url": src,
+                "images": [src],
+                "enriched": False,
+            })
+            if len(lots) >= limit:
+                break
+
+        return lots
+
+    async def search_iaai(self, site_key: str, query: str, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Використовує Bidfax як резервне джерело лотів з фото для IAAI США та Канада."""
+        if filters is None:
+            filters = {"site": site_key}
+        return await self.fetch_bidfax_lots(site_key, filters, limit=MAX_LOTS)
 
     # ------------------------------------------------ загальний пошук за фільтрами
 
@@ -503,8 +577,10 @@ class LotParserService:
         try:
             if site["source"] == "copart":
                 live = await self.search_copart(site_key, query)
+                if not live:
+                    live = await self.fetch_bidfax_lots(site_key, filters, limit=limit)
             else:
-                live = await self.search_iaai(site_key, query)
+                live = await self.search_iaai(site_key, query, filters)
         except Exception:
             logger.exception("Живий пошук %s завершився помилкою", site_key)
             live = []
