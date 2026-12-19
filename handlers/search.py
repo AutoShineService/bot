@@ -8,15 +8,60 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, URLInputFile
 
+import services.parser as _parser_mod
 from database import _DB_LOCK, _get_conn, get_lot_by_number
-from services.parser import AuctionParser
 
 router = Router(name="search")
 
 MANAGER_TG = "AutoShine_service"
-parser = AuctionParser()
-
 VIN_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b", re.IGNORECASE)
+
+
+def _resolve_parser():
+    existing = getattr(_parser_mod, "parser", None)
+    if existing is not None:
+        return existing
+    for cls_name in ("AuctionParser", "CopartParser", "Parser"):
+        cls = getattr(_parser_mod, cls_name, None)
+        if callable(cls):
+            return cls()
+    return None
+
+
+parser = _resolve_parser()
+
+
+def _extract_lot_and_domain(raw: str) -> tuple[str | None, str]:
+    if parser is not None and hasattr(parser, "extract_lot_number"):
+        lot_id, domain = parser.extract_lot_number(raw)
+        return lot_id, domain or "copart.com"
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    domain = "copart.ca" if "copart.ca" in raw.lower() else "copart.com"
+    return (digits if len(digits) >= 5 else None), domain
+
+
+async def _fetch_lot_fallback(lot_id: str, domain: str) -> dict | None:
+    if parser is None:
+        return None
+    for method_name in ("fetch_copart_lot", "fetch_lot", "get_lot"):
+        fn = getattr(parser, method_name, None)
+        if callable(fn):
+            try:
+                res = fn(lot_id, domain=domain) if method_name == "fetch_copart_lot" else fn(lot_id)
+                if asyncio.iscoroutine(res):
+                    return await asyncio.wait_for(res, timeout=9.0)
+                return res
+            except TypeError:
+                try:
+                    res = fn(lot_id)
+                    if asyncio.iscoroutine(res):
+                        return await asyncio.wait_for(res, timeout=9.0)
+                    return res
+                except Exception:
+                    return None
+            except Exception:
+                return None
+    return None
 
 
 def _ensure_favorites_table(conn: sqlite3.Connection) -> None:
@@ -133,15 +178,15 @@ def _lot_card_kb(lot: dict) -> InlineKeyboardMarkup:
         else f"Вітаю! Заявка з бота AutoShineImport: {title} ({auction})"
     )
 
-    row_top = [InlineKeyboardButton(text="🌐 На аукціоні ↗", url=lot_url)]
-    row_top.append(InlineKeyboardButton(text="📊 Bidfax (продажі) ↗", url=bidfax_url))
-
     fav_data = f"fav:add:{lot_no or quote_plus(title[:32])}"
     calc_data = f"calc:lot:{lot_no or '0'}"
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            row_top,
+            [
+                InlineKeyboardButton(text="🌐 На аукціоні ↗", url=lot_url),
+                InlineKeyboardButton(text="📊 Bidfax (продажі) ↗", url=bidfax_url),
+            ],
             [
                 InlineKeyboardButton(text="⭐ В обране", callback_data=fav_data),
                 InlineKeyboardButton(text="🧮 Розрахунок під ключ", callback_data=calc_data),
@@ -182,21 +227,18 @@ async def cmd_lot(message: Message) -> None:
         await message.answer("Використання: <code>/lot 76659966</code>")
         return
     raw = parts[1].strip()
-    lot_id, domain = parser.extract_lot_number(raw)
+    lot_id, domain = _extract_lot_and_domain(raw)
     lot_key = lot_id or raw
 
     lot = await asyncio.to_thread(get_lot_by_number, lot_key)
     if not lot and lot_id:
-        try:
-            lot = await asyncio.wait_for(parser.fetch_copart_lot(lot_id, domain=domain), timeout=9.0)
-        except Exception:
-            lot = None
+        lot = await _fetch_lot_fallback(lot_id, domain)
 
     if not lot:
         lead_text = f"Вітаю! Цікавить лот {lot_key} (Copart)."
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🌐 Copart ↗", url=f"https://www.{domain or 'copart.com'}/lot/{lot_key}")],
+                [InlineKeyboardButton(text="🌐 Copart ↗", url=f"https://www.{domain}/lot/{lot_key}")],
                 [InlineKeyboardButton(text="📊 Bidfax ↗", url=f"https://en.bidfax.info/?search={quote_plus(lot_key)}")],
                 [InlineKeyboardButton(text="✍️ Написати менеджеру ↗", url=f"https://t.me/{MANAGER_TG}?text={quote_plus(lead_text)}")],
             ]
