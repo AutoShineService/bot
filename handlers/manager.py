@@ -8,7 +8,7 @@ from aiogram.filters import Command
 from aiogram.types import Message
 
 from config import ADMIN_ID, MANAGER_USERNAME, NOTIFY_IDS, NOTIFY_USERNAMES
-from database import get_stats
+from database import get_bot_stats
 
 router = Router(name="manager")
 logger = logging.getLogger(__name__)
@@ -41,7 +41,9 @@ async def notify_managers(bot: Any, text: str) -> None:
 async def cmd_stats(message: Message) -> None:
     if not _is_manager(message):
         return
-    stats = await asyncio.to_thread(get_stats)
+    stats = await asyncio.to_thread(get_bot_stats)
+    if not isinstance(stats, dict):
+        stats = {}
     lines = [
         "<b>📊 Статистика AutoShineImport</b>",
         f"• Користувачів: <b>{stats.get('users', 0)}</b>",
