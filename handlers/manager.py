@@ -34,7 +34,11 @@ async def notify_managers(bot: Any, text: str) -> None:
         try:
             await bot.send_message(chat_id, text)
         except Exception:
-            logger.debug("Не удалось отправить уведомление менеджеру %s", chat_id, exc_info=True)
+            logger.debug(
+                "Не удалось отправить уведомление менеджеру %s",
+                chat_id,
+                exc_info=True
+            )
 
 
 @router.message(Command("stats"))
