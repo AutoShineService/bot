@@ -123,7 +123,11 @@ def normalize_copart_item(it: dict[str, Any], site_key: str) -> dict[str, Any] |
     model = str(it.get("lm") or "").strip().upper()
     trim = str(it.get("ltrim") or "").strip().upper()
     fallback_title = str(it.get("ld") or "").strip().upper()
-    title = " ".join(str(x) for x in (year or "", make, model, trim) if x).strip() or fallback_title or f"Лот {lot_no}"
+    title = (
+        " ".join(str(x) for x in (year or "", make, model, trim) if x).strip()
+        or fallback_title
+        or f"Лот {lot_no}"
+    )
 
     engine_raw = str(it.get("egn") or "").strip()
     fuel = normalize_fuel(str(it.get("ft") or ""), engine_raw, title, make)
@@ -182,20 +186,33 @@ def _price_ref_usd(lot: dict[str, Any]) -> int:
     return int(value * CAD_TO_USD) if lot.get("currency") == "CAD" else value
 
 
-def lot_matches(lot: dict[str, Any], f: dict[str, Any], *, level: int = 2) -> bool:
-    """
-    level 2: строгие фильтры (марка, модель, год, топливо, объём, привод, КПП, пробег, день, бюджет)
-    level 1: марка, модель, год, топливо
-    level 0: только марка/модель (или любой лот, если марка ANY)
-    """
+def _matches_make_model(lot: dict[str, Any], f: dict[str, Any], *, require_model: bool = True) -> bool:
     title = str(lot.get("title") or "").upper()
+    lot_make = str(lot.get("make") or "").upper()
+    lot_model = str(lot.get("model") or "").upper()
 
     make = str(f.get("make") or "ANY").upper()
-    if make != "ANY" and make not in title and make not in str(lot.get("make") or ""):
-        return False
+    if make != "ANY":
+        make_tokens = [t for t in re.split(r"[\s\-/]+", make) if len(t) >= 2]
+        if make not in title and make not in lot_make and not any(t in title for t in make_tokens):
+            return False
 
     model = str(f.get("model") or "ANY").upper()
-    if model != "ANY" and model not in title:
+    if require_model and model != "ANY":
+        model_tokens = [t for t in re.split(r"[\s\-/]+", model) if len(t) >= 2]
+        if model not in title and model not in lot_model and not any(t in title for t in model_tokens):
+            return False
+
+    return True
+
+
+def lot_matches(lot: dict[str, Any], f: dict[str, Any], *, level: int = 2) -> bool:
+    """
+    level 2: марка + модель + все второстепенные фильтры
+    level 1: марка + модель + год + топливо
+    level 0: только марка/модель (без подмеса других марок!)
+    """
+    if not _matches_make_model(lot, f, require_model=(level >= 1)):
         return False
 
     min_year = parse_min_year(f.get("year")) if str(f.get("year") or "ANY") != "ANY" else None
@@ -275,6 +292,7 @@ class LotParserService:
         self.max_photo_cache = max_photo_cache
         self._photo_cache: dict[str, tuple[float, bytes, str]] = {}
         self._bidfax_cache: dict[str, tuple[float, str]] = {}
+        self._bidfax_blocked_until: float = 0.0
         self._sem: asyncio.Semaphore | None = None
         self._client: httpx.AsyncClient | None = None
 
@@ -499,7 +517,6 @@ class LotParserService:
         filters: dict[str, Any],
         limit: int = MAX_LOTS,
     ) -> list[dict[str, Any]]:
-        """Резервный поиск карточек лотов через DuckDuckGo HTML (когда Copart/IAAI/Bidfax режут запросы)."""
         site = AUCTION_SITES.get(site_key, AUCTION_SITES["copart_us"])
         domain = site["domain"].removeprefix("www.")
         ddg_q = f"site:{domain} {query}".strip()
@@ -525,7 +542,9 @@ class LotParserService:
                 continue
 
             title = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
-            m_lot = re.search(r"/(?:lot|VehicleDetail)/(\d{6,10})", href, re.I) or re.search(r"\b(\d{7,10})\b", f"{href} {title}")
+            m_lot = re.search(r"/(?:lot|VehicleDetail)/(\d{6,10})", href, re.I) or re.search(
+                r"\b(\d{7,10})\b", f"{href} {title}"
+            )
             lot_no = m_lot.group(1) if m_lot else str(abs(hash(href)) % 10**8)
             if lot_no in seen:
                 continue
@@ -534,47 +553,59 @@ class LotParserService:
             m_yr = re.search(r"\b(20\d{2}|199\d)\b", title)
             lot_year = int(m_yr.group(1)) if m_yr else (year or 0)
 
-            lots.append({
-                "lot_number": lot_no,
-                "title": title.upper() or f"Лот {lot_no}",
-                "year": lot_year,
-                "make": "" if make == "ANY" else make,
-                "model": "" if model == "ANY" else model,
-                "auction": site["label"],
-                "site_key": site_key,
-                "region": site["region"],
-                "currency": site["currency"],
-                "bid": 0,
-                "buy_now": 0,
-                "price": 0,
-                "mileage_mi": 0,
-                "fuel": "",
-                "volume": None,
-                "drive": "",
-                "transmission": "",
-                "damage": "",
-                "condition": "",
-                "run_and_drive": False,
-                "location": "",
-                "vin": "",
-                "sale_ts": None,
-                "url": href,
-                "image_url": "",
-                "images": [],
-                "enriched": False,
-            })
+            lots.append(
+                {
+                    "lot_number": lot_no,
+                    "title": title.upper() or f"Лот {lot_no}",
+                    "year": lot_year,
+                    "make": "" if make == "ANY" else make,
+                    "model": "" if model == "ANY" else model,
+                    "auction": site["label"],
+                    "site_key": site_key,
+                    "region": site["region"],
+                    "currency": site["currency"],
+                    "bid": 0,
+                    "buy_now": 0,
+                    "price": 0,
+                    "mileage_mi": 0,
+                    "fuel": "",
+                    "volume": None,
+                    "drive": "",
+                    "transmission": "",
+                    "damage": "",
+                    "condition": "",
+                    "run_and_drive": False,
+                    "location": "",
+                    "vin": "",
+                    "sale_ts": None,
+                    "url": href,
+                    "image_url": "",
+                    "images": [],
+                    "enriched": False,
+                }
+            )
             if len(lots) >= limit:
                 break
 
         return lots
 
     async def fetch_bidfax_lots(self, site_key: str, filters: dict[str, Any], limit: int = MAX_LOTS) -> list[dict[str, Any]]:
+        if time.monotonic() < self._bidfax_blocked_until:
+            return []
         site = AUCTION_SITES.get(site_key, AUCTION_SITES["copart_us"])
         make = str(filters.get("make") or "ANY").upper()
         model = str(filters.get("model") or "ANY").upper()
         year = parse_min_year(filters.get("year")) if str(filters.get("year") or "ANY") != "ANY" else None
 
-        parts = [p for p in (make if make != "ANY" else "", model if model != "ANY" else "", str(year) if year else "") if p]
+        parts = [
+            p
+            for p in (
+                make if make != "ANY" else "",
+                model if model != "ANY" else "",
+                str(year) if year else "",
+            )
+            if p
+        ]
         queries = [" ".join(parts).strip()] if parts else []
         if make != "ANY" and model != "ANY":
             queries.append(f"{make} {model}")
@@ -610,37 +641,43 @@ class LotParserService:
 
                 lot_no_match = re.search(r"(\d{7,10})", f"{href} {alt}")
                 lot_no = lot_no_match.group(1) if lot_no_match else str(abs(hash(src)) % 10**8)
-                title = alt or f"{year or ''} {make if make != 'ANY' else ''} {model if model != 'ANY' else ''}".strip() or f"Лот {lot_no}"
+                title = (
+                    alt
+                    or f"{year or ''} {make if make != 'ANY' else ''} {model if model != 'ANY' else ''}".strip()
+                    or f"Лот {lot_no}"
+                )
 
-                lots.append({
-                    "lot_number": lot_no,
-                    "title": title.upper(),
-                    "year": year or 0,
-                    "make": "" if make == "ANY" else make,
-                    "model": "" if model == "ANY" else model,
-                    "auction": site["label"],
-                    "site_key": site_key,
-                    "region": site["region"],
-                    "currency": site["currency"],
-                    "bid": 0,
-                    "buy_now": 0,
-                    "price": 0,
-                    "mileage_mi": 0,
-                    "fuel": "",
-                    "volume": None,
-                    "drive": "",
-                    "transmission": "",
-                    "damage": "",
-                    "condition": "",
-                    "run_and_drive": False,
-                    "location": "",
-                    "vin": "",
-                    "sale_ts": None,
-                    "url": href or f"{site['search_url']}{quote_plus(query)}",
-                    "image_url": src,
-                    "images": [src],
-                    "enriched": False,
-                })
+                lots.append(
+                    {
+                        "lot_number": lot_no,
+                        "title": title.upper(),
+                        "year": year or 0,
+                        "make": "" if make == "ANY" else make,
+                        "model": "" if model == "ANY" else model,
+                        "auction": site["label"],
+                        "site_key": site_key,
+                        "region": site["region"],
+                        "currency": site["currency"],
+                        "bid": 0,
+                        "buy_now": 0,
+                        "price": 0,
+                        "mileage_mi": 0,
+                        "fuel": "",
+                        "volume": None,
+                        "drive": "",
+                        "transmission": "",
+                        "damage": "",
+                        "condition": "",
+                        "run_and_drive": False,
+                        "location": "",
+                        "vin": "",
+                        "sale_ts": None,
+                        "url": href or f"{site['search_url']}{quote_plus(query)}",
+                        "image_url": src,
+                        "images": [src],
+                        "enriched": False,
+                    }
+                )
                 if len(lots) >= max(limit * 2, 6):
                     break
             if len(lots) >= limit:
@@ -654,7 +691,6 @@ class LotParserService:
         site = AUCTION_SITES.get(site_key, AUCTION_SITES["iaai_us"])
         lots: list[dict[str, Any]] = []
 
-        # 1. Пробуем прямой поиск IAAI
         search_url = f"{site['search_url']}{quote_plus(query)}"
         resp = await self._get(search_url, timeout=8.0)
         if resp is not None and resp.status_code == 200 and resp.text:
@@ -671,46 +707,46 @@ class LotParserService:
                 seen.add(lot_no)
                 title = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip() or f"IAAI Лот {lot_no}"
                 full_url = href if href.startswith("http") else f"https://{site['domain']}{href}"
-                lots.append({
-                    "lot_number": lot_no,
-                    "title": title.upper(),
-                    "year": parse_min_year(filters.get("year")) or 0,
-                    "make": "" if str(filters.get("make") or "ANY") == "ANY" else str(filters["make"]).upper(),
-                    "model": "" if str(filters.get("model") or "ANY") == "ANY" else str(filters["model"]).upper(),
-                    "auction": site["label"],
-                    "site_key": site_key,
-                    "region": site["region"],
-                    "currency": site["currency"],
-                    "bid": 0,
-                    "buy_now": 0,
-                    "price": 0,
-                    "mileage_mi": 0,
-                    "fuel": "",
-                    "volume": None,
-                    "drive": "",
-                    "transmission": "",
-                    "damage": "",
-                    "condition": "",
-                    "run_and_drive": False,
-                    "location": "",
-                    "vin": "",
-                    "sale_ts": None,
-                    "url": full_url,
-                    "image_url": "",
-                    "images": [],
-                    "enriched": False,
-                })
+                lots.append(
+                    {
+                        "lot_number": lot_no,
+                        "title": title.upper(),
+                        "year": parse_min_year(filters.get("year")) or 0,
+                        "make": "" if str(filters.get("make") or "ANY") == "ANY" else str(filters["make"]).upper(),
+                        "model": "" if str(filters.get("model") or "ANY") == "ANY" else str(filters["model"]).upper(),
+                        "auction": site["label"],
+                        "site_key": site_key,
+                        "region": site["region"],
+                        "currency": site["currency"],
+                        "bid": 0,
+                        "buy_now": 0,
+                        "price": 0,
+                        "mileage_mi": 0,
+                        "fuel": "",
+                        "volume": None,
+                        "drive": "",
+                        "transmission": "",
+                        "damage": "",
+                        "condition": "",
+                        "run_and_drive": False,
+                        "location": "",
+                        "vin": "",
+                        "sale_ts": None,
+                        "url": full_url,
+                        "image_url": "",
+                        "images": [],
+                        "enriched": False,
+                    }
+                )
                 if len(lots) >= MAX_LOTS:
                     break
             if lots:
                 return lots
 
-        # 2. Резерв через Bidfax
         lots = await self.fetch_bidfax_lots(site_key, filters, limit=MAX_LOTS)
         if lots:
             return lots
 
-        # 3. Резерв через DuckDuckGo
         return await self._search_duckduckgo_lots(site_key, query, filters, limit=MAX_LOTS)
 
     async def find_lots(self, filters: dict[str, Any], limit: int = MAX_LOTS) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -750,10 +786,13 @@ class LotParserService:
             logger.exception("Живий пошук %s завершився помилкою", site_key)
             live = []
 
+        strict_brand = make.upper() != "ANY"
+        levels = (2, 1) if strict_brand else (2, 1, 0)
+
         if live:
             meta["live_ok"] = True
             await asyncio.to_thread(set_lot_cache_many, live)
-            for lvl in (2, 1, 0):
+            for lvl in levels:
                 if len(result) >= limit:
                     break
                 matched = [l for l in live if lot_matches(l, filters, level=lvl)]
@@ -766,7 +805,7 @@ class LotParserService:
             except Exception:
                 logger.exception("Не вдалося прочитати кеш лотів")
                 cached = []
-            for lvl in (2, 1, 0):
+            for lvl in levels:
                 if len(result) >= limit:
                     break
                 add([l for l in cached if l.get("site_key") == site_key and lot_matches(l, filters, level=lvl)])
@@ -774,13 +813,21 @@ class LotParserService:
         return result[:limit], meta
 
     async def _bidfax_page(self, query: str) -> str | None:
-        key = query.strip().lower()
         now = time.monotonic()
+        if now < self._bidfax_blocked_until:
+            return None
+        key = query.strip().lower()
         cached = self._bidfax_cache.get(key)
         if cached and now - cached[0] < 3600:
             return cached[1]
         resp = await self._get(f"https://en.bidfax.info/?search={quote_plus(query)}", timeout=6.0)
-        if resp is None or resp.status_code != 200 or not resp.text:
+        if resp is None:
+            return None
+        if resp.status_code == 403:
+            self._bidfax_blocked_until = now + 900
+            logger.warning("Bidfax вернул 403 — пауза на 15 минут")
+            return None
+        if resp.status_code != 200 or not resp.text:
             return None
         if len(self._bidfax_cache) > 100:
             self._bidfax_cache.clear()
@@ -849,7 +896,8 @@ class LotParserService:
 
         try:
             images = [
-                u for u in [lot.get("image_url"), *(lot.get("images") or [])]
+                u
+                for u in [lot.get("image_url"), *(lot.get("images") or [])]
                 if isinstance(u, str) and u.startswith("http")
             ]
             images = list(dict.fromkeys(images))
@@ -857,7 +905,7 @@ class LotParserService:
                 image = await self._page_image(str(lot["url"]))
                 if image:
                     images.append(image)
-            if len(images) < 3 and number:
+            if len(images) < 3 and number and time.monotonic() >= self._bidfax_blocked_until:
                 extra = await self.fetch_bidfax_photos(number, limit=4)
                 for u in extra:
                     if u not in images:
@@ -871,13 +919,13 @@ class LotParserService:
             logger.debug("enrich photo failed for %s", number, exc_info=True)
 
         try:
-            if number and not _valid_vin(lot.get("vin")):
+            if number and not _valid_vin(lot.get("vin")) and time.monotonic() >= self._bidfax_blocked_until:
                 lot["vin"] = await self.fetch_vin_bidfax(number)
         except Exception:
             logger.debug("enrich vin failed for %s", number, exc_info=True)
 
         try:
-            if "bidfax_avg" not in lot:
+            if "bidfax_avg" not in lot and time.monotonic() >= self._bidfax_blocked_until:
                 lot["bidfax_avg"] = await self.fetch_bidfax_avg(lot)
         except Exception:
             logger.debug("enrich bidfax failed for %s", number, exc_info=True)
