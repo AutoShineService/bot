@@ -11,6 +11,7 @@ from aiogram.types import BotCommand, ErrorEvent
 from config import BOT_TOKEN
 from database import init_db
 from handlers import manager, search, start
+from services.parser import parser
 from texts import GENERIC_ERROR_TEXT
 
 logger = logging.getLogger(__name__)
@@ -64,7 +65,6 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher()
-    # Порядок важливий: менеджер -> меню/майстер -> пошук і VIN
     dp.include_router(manager.router)
     dp.include_router(start.router)
     dp.include_router(search.router)
@@ -89,6 +89,7 @@ async def main() -> None:
             allowed_updates=dp.resolve_used_update_types(),
         )
     finally:
+        await parser.aclose()
         await bot.session.close()
         await runner.cleanup()
 
