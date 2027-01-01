@@ -4,88 +4,58 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN в переменных окружения (Environment)!")
 
-def _str(name: str, default: str = "") -> str:
-    return (os.getenv(name) or default).strip()
+MANAGER_USERNAME = os.getenv("MANAGER_USERNAME", "AutoShineImport").strip().lstrip("@")
+DATABASE_PATH = os.getenv("DATABASE_PATH", "bot.db").strip()
 
+MIN_LOTS = int(os.getenv("MIN_LOTS", "2"))
+MAX_LOTS = int(os.getenv("MAX_LOTS", "5"))
 
-def _int(name: str, default: int) -> int:
-    try:
-        return int(_str(name) or default)
-    except ValueError:
-        return default
+HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "10.0"))
+SEARCH_TIMEOUT = float(os.getenv("SEARCH_TIMEOUT", "12.0"))
+LOT_CACHE_TTL = int(os.getenv("LOT_CACHE_TTL", "900"))
+PHOTO_CACHE_TTL = int(os.getenv("PHOTO_CACHE_TTL", "1800"))
 
-
-def _float(name: str, default: float) -> float:
-    try:
-        return float(_str(name) or default)
-    except ValueError:
-        return default
-
-
-BOT_TOKEN = _str("BOT_TOKEN")
-MANAGER_USERNAME = _str("MANAGER_USERNAME", "AutoShine_service").lstrip("@").strip()
-PARTNER_USERNAME = _str("PARTNER_USERNAME", "an06s").lstrip("@").strip()
-MY_USERNAME = _str("MY_USERNAME", "codelinecreator").lstrip("@").strip()
-ADMIN_ID = _int("ADMIN_ID", 0)
-CAD_TO_USD = _float("CAD_TO_USD", 0.72)
-
-DB_PATH = _str("DB_PATH", "bot.db")
-LOT_CACHE_TTL = _int("LOT_CACHE_TTL", 3600)
-PHOTO_CACHE_TTL = _int("PHOTO_CACHE_TTL", 3600)
-HTTP_TIMEOUT = _float("HTTP_TIMEOUT", 8.0)
-SEARCH_TIMEOUT = _float("SEARCH_TIMEOUT", 14.0)
-
-MIN_LOTS = 3
-MAX_LOTS = _int("MAX_LOTS", 5)
-
-NOTIFY_USERNAMES: set[str] = {
-    u.lower()
-    for u in (MANAGER_USERNAME, PARTNER_USERNAME, MY_USERNAME)
-    if u
-}
-
-NOTIFY_IDS: set[int] = {
-    int(x)
-    for x in _str("NOTIFY_IDS").replace(",", " ").split()
-    if x.lstrip("-").isdigit()
-}
+CAD_TO_USD = float(os.getenv("CAD_TO_USD", "0.73"))
 
 AUCTION_SITES: dict[str, dict[str, str]] = {
     "copart_us": {
         "label": "🇺🇸 Copart США",
         "domain": "www.copart.com",
-        "currency": "USD",
-        "region": "US",
         "source": "copart",
+        "region": "US",
+        "currency": "USD",
         "search_url": "https://www.copart.com/lotSearchResults/?free=true&query=",
         "lot_url": "https://www.copart.com/lot/",
     },
     "iaai_us": {
         "label": "🇺🇸 IAAI США",
         "domain": "www.iaai.com",
-        "currency": "USD",
-        "region": "US",
         "source": "iaai",
-        "search_url": "https://www.iaai.com/Search?q=",
+        "region": "US",
+        "currency": "USD",
+        "search_url": "https://www.iaai.com/Search?url=",
         "lot_url": "https://www.iaai.com/VehicleDetail/",
     },
     "copart_ca": {
         "label": "🇨🇦 Copart Канада",
         "domain": "www.copart.ca",
-        "currency": "CAD",
-        "region": "CA",
         "source": "copart",
+        "region": "CA",
+        "currency": "CAD",
         "search_url": "https://www.copart.ca/lotSearchResults/?free=true&query=",
         "lot_url": "https://www.copart.ca/lot/",
     },
     "iaai_ca": {
         "label": "🇨🇦 IAAI Канада",
         "domain": "ca.iaai.com",
-        "currency": "CAD",
-        "region": "CA",
         "source": "iaai",
-        "search_url": "https://ca.iaai.com/Search?q=",
+        "region": "CA",
+        "currency": "CAD",
+        "search_url": "https://ca.iaai.com/Search?url=",
         "lot_url": "https://ca.iaai.com/VehicleDetail/",
     },
 }
