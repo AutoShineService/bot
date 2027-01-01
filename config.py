@@ -10,6 +10,7 @@ if not BOT_TOKEN:
 
 MANAGER_USERNAME = os.getenv("MANAGER_USERNAME", "AutoShineImport").strip().lstrip("@")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "bot.db").strip()
+DB_PATH = DATABASE_PATH
 
 MIN_LOTS = int(os.getenv("MIN_LOTS", "2"))
 MAX_LOTS = int(os.getenv("MAX_LOTS", "5"))
