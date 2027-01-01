@@ -29,7 +29,6 @@ BIDFAX_PRICE_RE = re.compile(
     re.I,
 )
 
-# Об'єм двигуна: кнопка -> (від, до) літрів
 VOLUME_BUCKETS: dict[str, tuple[float, float]] = {
     "15": (0.0, 1.75),
     "20": (1.75, 2.25),
@@ -39,8 +38,6 @@ VOLUME_BUCKETS: dict[str, tuple[float, float]] = {
 
 EV_KEYWORDS = ("BOLT EV", "ID.4", "ID4", "MACH-E", "LEAF", "IONIQ 5", "IONIQ 6", "EQB", "EQE", "EQS")
 
-
-# ============================================================ нормалізація даних
 
 def _to_int(value: Any) -> int:
     if value is None:
@@ -55,7 +52,6 @@ def _to_int(value: Any) -> int:
 
 
 def _to_ts(value: Any) -> int | None:
-    """Копарт віддає дату торгів у мілісекундах — зберігаємо в секундах."""
     n = _to_int(value)
     if n <= 0:
         return None
@@ -68,7 +64,6 @@ def _valid_vin(vin: Any) -> bool:
 
 
 def normalize_fuel(ft: str, engine: str, title: str, make: str) -> str:
-    """Завжди повертає значення: бензин за замовчуванням, щоб лоти не випадали з фільтра."""
     blob = f"{ft} {engine} {title}".upper()
     if "HYBRID" in blob:
         return "hybrid"
@@ -174,8 +169,6 @@ def normalize_copart_item(it: dict[str, Any], site_key: str) -> dict[str, Any] |
     }
 
 
-# ============================================================ фільтри
-
 def parse_min_year(value: Any) -> int | None:
     m = re.search(r"(19|20)\d{2}", str(value or ""))
     return int(m.group(0)) if m else None
@@ -189,8 +182,7 @@ def _price_ref_usd(lot: dict[str, Any]) -> int:
     return int(value * CAD_TO_USD) if lot.get("currency") == "CAD" else value
 
 
-def lot_matches(lot: dict[str, Any], f: dict[str, Any]) -> bool:
-    """Перевірка лоту фільтрами майстра. Невідомі дані НЕ виключають лот."""
+def lot_matches(lot: dict[str, Any], f: dict[str, Any], *, strict: bool = True) -> bool:
     title = str(lot.get("title") or "").upper()
 
     make = str(f.get("make") or "ANY").upper()
@@ -205,6 +197,9 @@ def lot_matches(lot: dict[str, Any], f: dict[str, Any]) -> bool:
     year = _to_int(lot.get("year"))
     if min_year and year and year < min_year:
         return False
+
+    if not strict:
+        return True
 
     fuel_f = f.get("fuel") or "ANY"
     fuel = lot.get("fuel") or ""
@@ -240,11 +235,11 @@ def lot_matches(lot: dict[str, Any], f: dict[str, Any]) -> bool:
     ts = lot.get("sale_ts")
     if day_f != "ANY" and ts:
         delta_h = (float(ts) - time.time()) / 3600.0
-        if day_f == "today" and not (-12 <= delta_h <= 24):
+        if day_f == "today" and not (-24 <= delta_h <= 36):
             return False
-        if day_f == "tomorrow" and not (24 < delta_h <= 48):
+        if day_f == "tomorrow" and not (12 <= delta_h <= 60):
             return False
-        if day_f == "3days" and not (-12 <= delta_h <= 72):
+        if day_f == "3days" and not (-24 <= delta_h <= 96):
             return False
 
     budget_f = str(f.get("budget") or "ANY")
@@ -256,8 +251,6 @@ def lot_matches(lot: dict[str, Any], f: dict[str, Any]) -> bool:
     return True
 
 
-# ============================================================ сервіс
-
 class LotParserService:
     def __init__(
         self,
@@ -265,7 +258,7 @@ class LotParserService:
         photo_ttl: int = PHOTO_CACHE_TTL,
         timeout: float = HTTP_TIMEOUT,
         search_timeout: float = SEARCH_TIMEOUT,
-        max_photo_cache: int = 300,
+        max_photo_cache: int = 80,
     ) -> None:
         self.lot_ttl = lot_ttl
         self.photo_ttl = photo_ttl
@@ -275,13 +268,23 @@ class LotParserService:
         self._photo_cache: dict[str, tuple[float, bytes, str]] = {}
         self._bidfax_cache: dict[str, tuple[float, str]] = {}
         self._sem: asyncio.Semaphore | None = None
-
-    # ------------------------------------------------ допоміжне
+        self._client: httpx.AsyncClient | None = None
 
     def _get_sem(self) -> asyncio.Semaphore:
         if self._sem is None:
             self._sem = asyncio.Semaphore(6)
         return self._sem
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=True)
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._photo_cache.clear()
+        self._bidfax_cache.clear()
 
     def _headers(self, url: str, is_json: bool = False, post: bool = False) -> dict[str, str]:
         host = (urlparse(url).netloc or "").lower()
@@ -309,8 +312,12 @@ class LotParserService:
     async def _get(self, url: str, *, is_json: bool = False, timeout: float | None = None) -> httpx.Response | None:
         try:
             async with self._get_sem():
-                async with httpx.AsyncClient(timeout=timeout or self.timeout, follow_redirects=True) as client:
-                    return await client.get(url, headers=self._headers(url, is_json=is_json))
+                client = await self._get_client()
+                return await client.get(
+                    url,
+                    headers=self._headers(url, is_json=is_json),
+                    timeout=timeout or self.timeout,
+                )
         except httpx.HTTPError as exc:
             logger.debug("GET %s failed: %s", url, exc)
             return None
@@ -331,15 +338,11 @@ class LotParserService:
         m = VIN_RE.search((text or "").upper())
         return m.group(0) if m else ""
 
-    # ------------------------------------------------ кеш
-
     async def get_lot_cached(self, lot_key: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(get_lot_cache_sync, lot_key, self.lot_ttl)
 
     async def set_lot_cached(self, lot_key: str, data: dict[str, Any]) -> None:
         await asyncio.to_thread(set_lot_cache_sync, lot_key, data)
-
-    # ------------------------------------------------ Copart: картка лоту
 
     async def fetch_copart_lot(self, lot_id: str, domain: str = "copart.com") -> dict[str, Any] | None:
         if not lot_id:
@@ -416,8 +419,6 @@ class LotParserService:
             await self.set_lot_cached(lot_id, result)
         return result
 
-    # ------------------------------------------------ Copart: пошук
-
     async def search_copart(self, site_key: str, query: str, size: int = 100) -> list[dict[str, Any]]:
         site = AUCTION_SITES[site_key]
         base = f"https://{site['domain']}"
@@ -450,30 +451,35 @@ class LotParserService:
             ),
         ]
 
-        async with httpx.AsyncClient(timeout=self.search_timeout, follow_redirects=True) as client:
-            for path, body in attempts:
-                url = base + path
-                try:
-                    resp = await client.post(url, json=body, headers=self._headers(url, is_json=True, post=True))
-                except httpx.HTTPError as exc:
-                    logger.warning("Copart %s: помилка запиту: %s", site_key, exc)
-                    continue
-                if resp.status_code != 200:
-                    logger.warning("Copart %s%s -> HTTP %s (можливо, захист від ботів)", site_key, path, resp.status_code)
-                    continue
-                try:
-                    payload = resp.json()
-                except ValueError:
-                    logger.warning("Copart %s%s: відповідь не JSON", site_key, path)
-                    continue
-                items = ((payload.get("data") or {}).get("results") or {}).get("content") or []
-                lots = [l for l in (normalize_copart_item(it, site_key) for it in items if isinstance(it, dict)) if l]
-                if lots:
-                    return lots
+        client = await self._get_client()
+        for path, body in attempts:
+            url = base + path
+            try:
+                async with self._get_sem():
+                    resp = await client.post(
+                        url,
+                        json=body,
+                        headers=self._headers(url, is_json=True, post=True),
+                        timeout=self.search_timeout,
+                    )
+            except httpx.HTTPError as exc:
+                logger.warning("Copart %s: помилка запиту: %s", site_key, exc)
+                continue
+            if resp.status_code != 200:
+                logger.warning("Copart %s%s -> HTTP %s", site_key, path, resp.status_code)
+                continue
+            try:
+                payload = resp.json()
+            except ValueError:
+                logger.warning("Copart %s%s: відповідь не JSON", site_key, path)
+                continue
+            items = ((payload.get("data") or {}).get("results") or {}).get("content") or []
+            lots = [l for l in (normalize_copart_item(it, site_key) for it in items if isinstance(it, dict)) if l]
+            if lots:
+                return lots
         return []
 
     async def fetch_bidfax_lots(self, site_key: str, filters: dict[str, Any], limit: int = MAX_LOTS) -> list[dict[str, Any]]:
-        """Фолбэк-пошук карток із фото через Bidfax (для IAAI США/Канада та Copart Канада)."""
         site = AUCTION_SITES.get(site_key, AUCTION_SITES["copart_us"])
         make = str(filters.get("make") or "ANY").upper()
         model = str(filters.get("model") or "ANY").upper()
@@ -540,18 +546,15 @@ class LotParserService:
                 "images": [src],
                 "enriched": False,
             })
-            if len(lots) >= limit:
+            if len(lots) >= max(limit * 2, 6):
                 break
 
         return lots
 
     async def search_iaai(self, site_key: str, query: str, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        """Використовує Bidfax як резервне джерело лотів з фото для IAAI США та Канада."""
         if filters is None:
             filters = {"site": site_key}
         return await self.fetch_bidfax_lots(site_key, filters, limit=MAX_LOTS)
-
-    # ------------------------------------------------ загальний пошук за фільтрами
 
     async def find_lots(self, filters: dict[str, Any], limit: int = MAX_LOTS) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         site_key = str(filters.get("site") or "copart_us")
@@ -574,9 +577,12 @@ class LotParserService:
                     seen.add(number)
                     result.append(lot)
 
+        live: list[dict[str, Any]] = []
         try:
             if site["source"] == "copart":
                 live = await self.search_copart(site_key, query)
+                if not live and make != "ANY":
+                    live = await self.search_copart(site_key, make)
                 if not live:
                     live = await self.fetch_bidfax_lots(site_key, filters, limit=limit)
             else:
@@ -588,42 +594,39 @@ class LotParserService:
         if live:
             meta["live_ok"] = True
             await asyncio.to_thread(set_lot_cache_many, live)
-            matched = [l for l in live if lot_matches(l, filters)]
+            matched = [l for l in live if lot_matches(l, filters, strict=True)]
             matched.sort(key=lambda l: (l.get("sale_ts") is None, l.get("sale_ts") or 0))
             add(matched)
 
+            if len(result) < limit:
+                relaxed = [l for l in live if lot_matches(l, filters, strict=False)]
+                relaxed.sort(key=lambda l: (l.get("sale_ts") is None, l.get("sale_ts") or 0))
+                add(relaxed)
+
         if len(result) < limit:
             try:
-                cached = await asyncio.to_thread(get_cached_lots, 400, 86400)
+                cached = await asyncio.to_thread(get_cached_lots, 400, 7 * 86400)
             except Exception:
                 logger.exception("Не вдалося прочитати кеш лотів")
                 cached = []
-            stale_before = time.time() - 12 * 3600
-            add(
-                [
-                    l
-                    for l in cached
-                    if l.get("site_key") == site_key
-                    and not (l.get("sale_ts") and l["sale_ts"] < stale_before)
-                    and lot_matches(l, filters)
-                ]
-            )
+            add([l for l in cached if l.get("site_key") == site_key and lot_matches(l, filters, strict=True)])
+            if len(result) < limit:
+                add([l for l in cached if l.get("site_key") == site_key and lot_matches(l, filters, strict=False)])
 
         return result[:limit], meta
 
-    # ------------------------------------------------ Bidfax: фото, VIN, середня ціна
-
     async def _bidfax_page(self, query: str) -> str | None:
         key = query.strip().lower()
+        now = time.monotonic()
         cached = self._bidfax_cache.get(key)
-        if cached and time.monotonic() - cached[0] < 3600:
+        if cached and now - cached[0] < 3600:
             return cached[1]
         resp = await self._get(f"https://en.bidfax.info/?search={quote_plus(query)}", timeout=6.0)
         if resp is None or resp.status_code != 200 or not resp.text:
             return None
-        if len(self._bidfax_cache) > 200:
+        if len(self._bidfax_cache) > 100:
             self._bidfax_cache.clear()
-        self._bidfax_cache[key] = (time.monotonic(), resp.text)
+        self._bidfax_cache[key] = (now, resp.text)
         return resp.text
 
     async def fetch_vin_bidfax(self, lot_number: str) -> str:
@@ -654,7 +657,6 @@ class LotParserService:
         return found
 
     async def fetch_bidfax_avg(self, lot: dict[str, Any]) -> int | None:
-        """Реальна середня за 'Final bid' на сторінці Bidfax. Якщо даних нема — None (нічого не вигадуємо)."""
         parts = [str(lot.get("year") or ""), str(lot.get("make") or ""), str(lot.get("model") or "")]
         query = " ".join(p for p in parts if p).strip()
         if not query:
@@ -682,7 +684,6 @@ class LotParserService:
         return content if content.startswith("http") else ""
 
     async def enrich_lot(self, lot: dict[str, Any]) -> dict[str, Any]:
-        """Добирає до 4 фото, повний VIN і середню ціну Bidfax. Безпечно викликати повторно."""
         lot = dict(lot)
         if lot.get("enriched"):
             return lot
@@ -726,9 +727,11 @@ class LotParserService:
         lot["enriched"] = True
         return lot
 
-    # ------------------------------------------------ фото як байти (запасний варіант для Telegram)
-
     def _prune_photos(self) -> None:
+        now = time.monotonic()
+        expired = [k for k, v in self._photo_cache.items() if now - v[0] >= self.photo_ttl]
+        for k in expired:
+            self._photo_cache.pop(k, None)
         if len(self._photo_cache) <= self.max_photo_cache:
             return
         oldest = sorted(self._photo_cache.items(), key=lambda x: x[1][0])
@@ -762,18 +765,19 @@ class LotParserService:
                 missing.append(url)
 
         if missing:
-            async with httpx.AsyncClient(timeout=min(self.timeout, 5.5), follow_redirects=True) as client:
-                for url in missing:
-                    try:
-                        resp = await client.get(url, headers=self._headers(url))
-                    except httpx.HTTPError:
-                        continue
-                    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-                    if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 1024:
-                        key = hashlib.sha256(url.encode("utf-8")).hexdigest()
-                        self._photo_cache[key] = (now, resp.content, ctype)
-                        self._prune_photos()
-                        loaded.append((resp.content, ctype))
+            client = await self._get_client()
+            for url in missing:
+                try:
+                    async with self._get_sem():
+                        resp = await client.get(url, headers=self._headers(url), timeout=min(self.timeout, 6.0))
+                except httpx.HTTPError:
+                    continue
+                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 1024:
+                    key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+                    self._photo_cache[key] = (now, resp.content, ctype)
+                    self._prune_photos()
+                    loaded.append((resp.content, ctype))
 
         return loaded[:limit]
 
