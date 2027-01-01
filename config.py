@@ -12,6 +12,22 @@ MANAGER_USERNAME = os.getenv("MANAGER_USERNAME", "AutoShineImport").strip().lstr
 DATABASE_PATH = os.getenv("DATABASE_PATH", "bot.db").strip()
 DB_PATH = DATABASE_PATH
 
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
+
+NOTIFY_IDS: set[int] = {
+    int(x.strip())
+    for x in os.getenv("NOTIFY_IDS", "").split(",")
+    if x.strip().isdigit()
+}
+if ADMIN_ID:
+    NOTIFY_IDS.add(ADMIN_ID)
+
+NOTIFY_USERNAMES: set[str] = {
+    x.strip().lstrip("@").lower()
+    for x in os.getenv("NOTIFY_USERNAMES", MANAGER_USERNAME).split(",")
+    if x.strip()
+}
+
 MIN_LOTS = int(os.getenv("MIN_LOTS", "2"))
 MAX_LOTS = int(os.getenv("MAX_LOTS", "5"))
 
