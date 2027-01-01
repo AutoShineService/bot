@@ -11,8 +11,6 @@ from aiogram.types import (
 from config import AUCTION_SITES, MANAGER_USERNAME
 from services.calculator import build_bidfax_url
 
-# ------------------------------------------------------------ кнопки головного меню
-
 BTN_SEARCH = "🚗 Шукати авто"
 BTN_CALC = "🧮 Калькулятор розмитнення"
 BTN_VIN = "🔍 Перевірка VIN / Лоту"
@@ -20,8 +18,6 @@ BTN_FAVS = "⭐ Обране"
 BTN_HOT = "🔥 Гарячі лоти дня"
 BTN_HOW = "ℹ️ Як ми працюємо"
 BTN_MANAGER = "👨‍💼 Зв'язатися з менеджером"
-
-# ------------------------------------------------------------ довідники опцій майстра
 
 CATALOG: dict[str, list[str]] = {
     "ACURA": ["ILX", "MDX", "RDX", "TLX"],
@@ -44,7 +40,7 @@ CATALOG: dict[str, list[str]] = {
     "VOLVO": ["S60", "XC40", "XC60", "XC90"],
 }
 
-YEARS_LIST = [f"{y}+" for y in range(2016, 2026)]
+YEARS_LIST = [f"{y}+" for y in range(2016, 2027)]
 
 FUEL_OPTIONS = {"gas": "⛽ Бензин", "ev": "⚡ Електро", "ANY": "Будь-яке"}
 VOLUME_OPTIONS = {"15": "1.5 л", "20": "2.0 л", "25": "2.5 л", "30": "3.0+ л", "ANY": "Будь-який"}
@@ -74,7 +70,6 @@ BUDGET_OPTIONS = {
     "ANY": "Будь-який бюджет",
 }
 
-# Поле callback -> {значення: підпис}. Використовується для валідації та підсумку.
 OPTION_LABELS: dict[str, dict[str, str]] = {
     "site": {k: v["label"] for k, v in AUCTION_SITES.items()},
     "fuel": FUEL_OPTIONS,
@@ -86,8 +81,6 @@ OPTION_LABELS: dict[str, dict[str, str]] = {
     "bn": BUDGET_OPTIONS,
 }
 
-
-# ------------------------------------------------------------ допоміжні функції
 
 def _btn(text: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=data)
@@ -143,8 +136,6 @@ def vin_lead_text(vin: str) -> str:
 GENERAL_LEAD_TEXT = "Вітаю! Хочу проконсультуватися щодо підбору та пригону авто з США/Канади."
 
 
-# ------------------------------------------------------------ головне меню
-
 def main_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         resize_keyboard=True,
@@ -156,8 +147,6 @@ def main_menu_kb() -> ReplyKeyboardMarkup:
         ],
     )
 
-
-# ------------------------------------------------------------ кроки майстра
 
 def site_kb() -> InlineKeyboardMarkup:
     keys = list(AUCTION_SITES.keys())
@@ -171,6 +160,7 @@ def site_kb() -> InlineKeyboardMarkup:
 
 def makes_kb() -> InlineKeyboardMarkup:
     rows = _chunk([(m, f"wiz:pick:make:{m}") for m in sorted(CATALOG)], 3)
+    rows.append([_btn("✍️ Ввести марку (EN)", "wiz:pick:make:CUSTOM")])
     rows.append([_btn("Будь-яка марка", "wiz:pick:make:ANY")])
     return _with_back(rows, "make")
 
@@ -216,8 +206,6 @@ def budget_kb() -> InlineKeyboardMarkup:
     return _options_kb("bn", "budget", BUDGET_OPTIONS, 3)
 
 
-# ------------------------------------------------------------ результати пошуку
-
 def build_search_url(filters: dict[str, Any]) -> str:
     site = AUCTION_SITES.get(str(filters.get("site")), AUCTION_SITES["copart_us"])
     parts = [
@@ -250,8 +238,6 @@ def search_result_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# ------------------------------------------------------------ картка лоту
-
 def lot_card_kb(lot: dict[str, Any], saved: bool = False) -> InlineKeyboardMarkup:
     lot_no = str(lot.get("lot_number") or "").strip()
     site = AUCTION_SITES.get(str(lot.get("site_key")), AUCTION_SITES["copart_us"])
@@ -271,8 +257,6 @@ def lot_card_kb(lot: dict[str, Any], saved: bool = False) -> InlineKeyboardMarku
     rows.append([InlineKeyboardButton(text="✍️ Менеджеру ↗", url=manager_url(lot_lead_text(lot)))])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-
-# ------------------------------------------------------------ менеджер / помилки
 
 def lead_manager_kb(text: str = GENERAL_LEAD_TEXT, label: str = "✍️ Написати менеджеру ↗") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, url=manager_url(text))]])
