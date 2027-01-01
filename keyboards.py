@@ -42,7 +42,7 @@ CATALOG: dict[str, list[str]] = {
 
 YEARS_LIST = [f"{y}+" for y in range(2016, 2027)]
 
-FUEL_OPTIONS = {"gas": "⛽ Бензин", "ev": "⚡ Електро", "ANY": "Будь-яке"}
+FUEL_OPTIONS = {"gas": "⛽ Бензин", "hybrid": "🔋 Гібрид", "ev": "⚡ Електро", "ANY": "Будь-яке"}
 VOLUME_OPTIONS = {"15": "1.5 л", "20": "2.0 л", "25": "2.5 л", "30": "3.0+ л", "ANY": "Будь-який"}
 DRIVE_OPTIONS = {
     "FWD": "Передній (FWD)",
@@ -168,6 +168,7 @@ def makes_kb() -> InlineKeyboardMarkup:
 def models_kb(make: str) -> InlineKeyboardMarkup:
     models = list(dict.fromkeys(CATALOG.get((make or "").upper(), [])))
     rows = _chunk([(m, f"wiz:pick:model:{m}") for m in models], 3)
+    rows.append([_btn("✍️ Ввести модель (EN)", "wiz:pick:model:CUSTOM")])
     rows.append([_btn("Будь-яка модель", "wiz:pick:model:ANY")])
     return _with_back(rows, "model")
 
@@ -179,7 +180,7 @@ def years_kb() -> InlineKeyboardMarkup:
 
 
 def fuel_kb() -> InlineKeyboardMarkup:
-    return _options_kb("fuel", "fuel", FUEL_OPTIONS, 2)
+    return _options_kb("fuel", "fuel", FUEL_OPTIONS, 3)
 
 
 def volume_kb() -> InlineKeyboardMarkup:
@@ -203,7 +204,11 @@ def day_kb() -> InlineKeyboardMarkup:
 
 
 def budget_kb() -> InlineKeyboardMarkup:
-    return _options_kb("bn", "budget", BUDGET_OPTIONS, 3)
+    items = [(label, f"wiz:pick:bn:{value}") for value, label in BUDGET_OPTIONS.items() if value != "ANY"]
+    rows = _chunk(items, 3)
+    rows.append([_btn("✍️ Ввести бюджет вручну ($)", "wiz:pick:bn:CUSTOM")])
+    rows.append([_btn(BUDGET_OPTIONS["ANY"], "wiz:pick:bn:ANY")])
+    return _with_back(rows, "budget")
 
 
 def build_search_url(filters: dict[str, Any]) -> str:
