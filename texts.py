@@ -87,8 +87,6 @@ def step_text(step_number: int, text: str) -> str:
     return f"<b>Крок {step_number}/{TOTAL_STEPS}.</b> {text}"
 
 
-# ------------------------------------------------------------ підсумок пошуку
-
 def _opt(field: str, value: Any) -> str:
     value = str(value or "ANY")
     labels = OPTION_LABELS.get(field, {})
@@ -127,8 +125,6 @@ def human_summary(filters: dict[str, Any]) -> str:
         f"• Бюджет: <b>{_opt('bn', filters.get('budget'))}</b>"
     )
 
-
-# ------------------------------------------------------------ картка лоту
 
 def format_lot_card(lot: dict[str, Any], turnkey_usd: int | None = None) -> str:
     esc = html.escape
@@ -208,8 +204,6 @@ def format_lot_card(lot: dict[str, Any], turnkey_usd: int | None = None) -> str:
         f"🔑 <b>VIN:</b> <code>{vin}</code>"
     )
 
-
-# ------------------------------------------------------------ детальний розрахунок
 
 def format_calc_breakdown(title: str, calc: dict[str, Any]) -> str:
     lot_usd = calc.get("lot_price_usd", 0)
