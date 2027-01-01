@@ -18,6 +18,7 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
 
 
@@ -55,8 +56,6 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
         )
         """
     )
-    # Міграція: стара версія створювала lot_cache з колонкою lot_number.
-    # Це лише кеш, тому безпечно перестворити таблицю.
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(lot_cache)").fetchall()}
     if cols and "lot_key" not in cols:
         conn.execute("DROP TABLE lot_cache")
@@ -73,7 +72,6 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
 
 @contextmanager
 def db() -> Iterator[sqlite3.Connection]:
-    """Потокобезпечне з'єднання: lock + commit/rollback + гарантоване закриття."""
     with _DB_LOCK:
         conn = _connect()
         try:
@@ -99,8 +97,6 @@ def init_db() -> None:
     with db():
         pass
 
-
-# ---------------------------------------------------------------- users
 
 def upsert_user(user_id: int, username: str | None = None, full_name: str | None = None) -> None:
     clean_username = (username or "").lstrip("@").strip() or None
@@ -153,8 +149,6 @@ def get_bot_stats() -> dict[str, int]:
     }
 
 
-# ---------------------------------------------------------------- watches (історія пошуків)
-
 def add_watch(user_id: int, query_text: str) -> int:
     with db() as conn:
         cur = conn.execute(
@@ -184,8 +178,6 @@ def remove_watch(watch_id: int, user_id: int | None = None) -> bool:
             )
         return (cur.rowcount or 0) > 0
 
-
-# ---------------------------------------------------------------- кеш лотів
 
 def get_lot_cache_sync(lot_key: str, ttl_seconds: int = 3600) -> dict[str, Any] | None:
     with db() as conn:
@@ -232,7 +224,6 @@ def set_lot_cache_sync(lot_key: str, payload: dict[str, Any]) -> None:
 
 
 def set_lot_cache_many(lots: list[dict[str, Any]]) -> None:
-    """Зберігає пачку лотів (ключ = номер лоту) однією транзакцією."""
     now = time.time()
     rows = [
         (str(l["lot_number"]), json.dumps(l, ensure_ascii=False), now)
@@ -252,6 +243,7 @@ def set_lot_cache_many(lots: list[dict[str, Any]]) -> None:
             """,
             rows,
         )
+        conn.execute("DELETE FROM lot_cache WHERE updated_at < ?", (now - 7 * 86400,))
 
 
 def get_cached_lots(limit: int = 400, ttl_seconds: int = 86400) -> list[dict[str, Any]]:
@@ -275,8 +267,6 @@ def get_cached_lots(limit: int = 400, ttl_seconds: int = 86400) -> list[dict[str
         result.append(data)
     return result
 
-
-# ---------------------------------------------------------------- обране
 
 def save_favorite(user_id: int, lot_key: str, title: str, payload: dict[str, Any]) -> None:
     with db() as conn:
@@ -332,7 +322,6 @@ def list_favorites(user_id: int, limit: int = 20) -> list[tuple[int, str, str, d
 
 
 def get_favorites_overview(limit: int = 30) -> list[dict[str, Any]]:
-    """Які лоти додавали в обране і хто саме (для панелі менеджера)."""
     with db() as conn:
         rows = conn.execute(
             """
