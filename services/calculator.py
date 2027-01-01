@@ -6,7 +6,6 @@ from config import CAD_TO_USD
 
 
 def build_bidfax_url(lot: dict[str, Any]) -> str:
-    """Посилання на пошук у Bidfax: за номером лоту, а якщо його немає — за назвою авто."""
     query = str(lot.get("lot_number") or "").strip()
     if not query:
         query = " ".join(
@@ -18,7 +17,6 @@ def build_bidfax_url(lot: dict[str, Any]) -> str:
 
 
 def lot_price(lot: dict[str, Any]) -> int:
-    """Ціна лоту у валюті аукціону (поточна ставка, а якщо її немає — Buy Now)."""
     for key in ("price", "bid", "buy_now"):
         try:
             value = int(lot.get(key) or 0)
@@ -72,7 +70,6 @@ def calculate_ukraine_turnkey(
 
 
 def calculate_for_lot(lot: dict[str, Any]) -> dict[str, int] | None:
-    """Повний розрахунок для лоту. None — якщо ціна невідома (ставок ще немає)."""
     price = lot_price(lot)
     if price <= 0:
         return None
