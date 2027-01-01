@@ -32,11 +32,10 @@ CAD_TO_USD = _float("CAD_TO_USD", 0.72)
 
 DB_PATH = _str("DB_PATH", "bot.db")
 LOT_CACHE_TTL = _int("LOT_CACHE_TTL", 3600)
-PHOTO_CACHE_TTL = _int("PHOTO_CACHE_TTL", 86400)
-HTTP_TIMEOUT = _float("HTTP_TIMEOUT", 6.0)
-SEARCH_TIMEOUT = _float("SEARCH_TIMEOUT", 12.0)
+PHOTO_CACHE_TTL = _int("PHOTO_CACHE_TTL", 3600)
+HTTP_TIMEOUT = _float("HTTP_TIMEOUT", 8.0)
+SEARCH_TIMEOUT = _float("SEARCH_TIMEOUT", 14.0)
 
-# Скільки лотів мінімум намагаємось показати і скільки максимум відправляємо
 MIN_LOTS = 3
 MAX_LOTS = _int("MAX_LOTS", 5)
 
@@ -46,14 +45,12 @@ NOTIFY_USERNAMES: set[str] = {
     if u
 }
 
-# Додаткові ID менеджерів: NOTIFY_IDS=12345,67890
 NOTIFY_IDS: set[int] = {
     int(x)
     for x in _str("NOTIFY_IDS").replace(",", " ").split()
     if x.lstrip("-").isdigit()
 }
 
-# Єдиний довідник майданчиків (порядок = порядок кнопок: США зверху, Канада знизу)
 AUCTION_SITES: dict[str, dict[str, str]] = {
     "copart_us": {
         "label": "🇺🇸 Copart США",
