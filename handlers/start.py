@@ -122,7 +122,13 @@ def _render(step: str, data: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]
         return step_text(n, "Яка марка? Оберіть кнопкою або натисніть <b>«Ввести марку (EN)»</b>."), makes_kb()
     if step == "model":
         make = str(data.get("make") or "")
-        return step_text(n, f"Модель для <b>{html.escape(make)}</b>? Оберіть кнопкою або введіть англійською."), models_kb(make)
+        return (
+            step_text(
+                n,
+                f"Модель для <b>{html.escape(make)}</b>? Оберіть кнопкою або натисніть <b>«Ввести модель (EN)»</b>.",
+            ),
+            models_kb(make),
+        )
     if step == "year":
         return step_text(n, "Роки випуску: від якого року? Оберіть кнопкою або введіть рік (наприклад, 2019)."), years_kb()
     if step == "fuel":
@@ -137,7 +143,13 @@ def _render(step: str, data: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]
         return step_text(n, "Максимальний пробіг:"), mileage_kb()
     if step == "day":
         return step_text(n, "На який день аукціон?"), day_kb()
-    return step_text(n, "Бюджет (ціна лоту). Оберіть кнопкою або напишіть суму числом у USD:"), budget_kb()
+    return (
+        step_text(
+            n,
+            "Бюджет (ціна лоту). Оберіть кнопкою або натисніть <b>«Ввести бюджет вручну ($)»</b>.",
+        ),
+        budget_kb(),
+    )
 
 
 async def _edit_step(message: Message, text: str, markup: InlineKeyboardMarkup) -> None:
@@ -328,7 +340,7 @@ async def cb_wiz_pick(callback: CallbackQuery, state: FSMContext) -> None:
     if not step:
         await callback.answer()
         return
-    if field in OPTION_LABELS and value not in OPTION_LABELS[field]:
+    if value != "CUSTOM" and field in OPTION_LABELS and value not in OPTION_LABELS[field]:
         await callback.answer("Кнопка застаріла. Почніть пошук заново.", show_alert=True)
         return
     await callback.answer()
@@ -342,6 +354,28 @@ async def cb_wiz_pick(callback: CallbackQuery, state: FSMContext) -> None:
             "✍️ Введіть марку авто <b>виключно англійською мовою</b> (наприклад: <code>PORSCHE</code>, <code>RIVIAN</code>, <code>LUCID</code>).\n"
             "Для скасування — /cancel",
             InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="wiz:back:make")]]),
+        )
+        return
+
+    if field == "model" and value == "CUSTOM":
+        make = str((await state.get_data()).get("make") or "").strip()
+        await state.set_state(WizardStates.waiting_model_text)
+        await _edit_step(
+            callback.message,
+            f"✍️ Введіть модель для <b>{html.escape(make)}</b> <b>виключно англійською мовою</b> "
+            "(наприклад: <code>CAYENNE</code>, <code>R1S</code>, <code>CX-5</code>).\n"
+            "Для скасування — /cancel",
+            InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="wiz:back:model")]]),
+        )
+        return
+
+    if field == "bn" and value == "CUSTOM":
+        await state.set_state(WizardStates.waiting_budget_text)
+        await _edit_step(
+            callback.message,
+            "✍️ Введіть максимальний бюджет у USD числом (наприклад: <code>5000</code>, <code>35000</code>, <code>50000</code>).\n"
+            "Для скасування — /cancel",
+            InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="wiz:back:budget")]]),
         )
         return
 
@@ -378,11 +412,11 @@ async def msg_wiz_make(message: Message, state: FSMContext) -> None:
 async def msg_wiz_model(message: Message, state: FSMContext) -> None:
     raw = re.sub(r"\s+", " ", message.text or "").strip()
     if CYRILLIC_RE.search(raw):
-        await message.answer("❗ Модель краще ввести <b>англійською</b>, наприклад <code>CAYENNE</code> або <code>R1S</code>.")
+        await message.answer("❗ Модель потрібно ввести <b>виключно англійською</b> (наприклад, <code>CAYENNE</code> або <code>R1S</code>).")
         return
     model = raw.upper()
     if not EN_MAKE_RE.match(model):
-        await message.answer("Введіть модель англійською, наприклад <b>CX-5</b>, або оберіть кнопкою.")
+        await message.answer("Введіть коректну модель англійською, наприклад <b>CX-5</b>, або оберіть кнопкою.")
         return
     await state.update_data(model=model)
     data = await state.get_data()
@@ -404,7 +438,7 @@ async def msg_wiz_year(message: Message, state: FSMContext) -> None:
 async def msg_wiz_budget(message: Message, state: FSMContext) -> None:
     digits = re.sub(r"[\s$,]", "", message.text or "")
     if not digits.isdigit() or int(digits) <= 0:
-        await message.answer("Введіть суму числом у USD, наприклад <b>12000</b>, або оберіть кнопку.")
+        await message.answer("Введіть суму числом у USD, наприклад <b>5000</b> або <b>35000</b>, або оберіть кнопкою.")
         return
     await state.update_data(budget=str(int(digits)))
     await _finalize(message, message.from_user.id if message.from_user else None, state, delete_source=False)
@@ -470,7 +504,7 @@ async def _finalize(message: Message, user_id: int | None, state: FSMContext, *,
     elif count > 0:
         header = "🤝 <b>Підбір готовий</b>"
         status = (
-            f"Знайдено лише <b>{count}</b> {plural_variants(count)} за вашими параметрами — показано всі, що є. "
+            f"Знайдено <b>{count}</b> {plural_variants(count)} — показано доступні варіанти (частину фільтрів пом'якшено, щоб не залишати видачу порожньою). "
             "Менеджер може підібрати більше варіантів."
         )
     else:
@@ -483,7 +517,7 @@ async def _finalize(message: Message, user_id: int | None, state: FSMContext, *,
     note = ""
     if not meta.get("live_supported", True):
         note = (
-            "\n\nℹ️ Автоматичний пошук по IAAI працює через резервне джерело — "
+            "\n\nℹ️ Пошук по IAAI працює через резервні джерела (IAAI/Bidfax/пошук) — "
             "повний список дивіться за кнопкою нижче."
         )
     elif not meta.get("live_ok", True) and count == 0:
