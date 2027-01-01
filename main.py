@@ -10,6 +10,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import BOT_TOKEN
 from database import init_db
+from handlers.manager import router as manager_router
 from handlers.search import router as search_router
 from handlers.start import router as start_router
 from services.parser import parser
@@ -19,6 +20,8 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+_POLLING_STARTED = False
 
 
 async def _health_handler(_request: web.Request) -> web.Response:
@@ -39,6 +42,12 @@ async def start_health_server() -> web.AppRunner:
 
 
 async def main() -> None:
+    global _POLLING_STARTED
+    if _POLLING_STARTED:
+        logger.warning("Polling уже запущен в этом процессе — повторный запуск пропущен")
+        return
+    _POLLING_STARTED = True
+
     await asyncio.to_thread(init_db)
 
     bot = Bot(
@@ -49,12 +58,19 @@ async def main() -> None:
 
     dp.include_router(start_router)
     dp.include_router(search_router)
+    dp.include_router(manager_router)
 
     runner = await start_health_server()
     try:
         await bot.delete_webhook(drop_pending_updates=True)
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        await asyncio.sleep(2)
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types(),
+            handle_signals=False,
+        )
     finally:
+        _POLLING_STARTED = False
         await parser.aclose()
         await bot.session.close()
         await runner.cleanup()
