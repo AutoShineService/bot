@@ -5,7 +5,7 @@ import re
 import statistics
 import time
 from typing import Any
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -182,7 +182,12 @@ def _price_ref_usd(lot: dict[str, Any]) -> int:
     return int(value * CAD_TO_USD) if lot.get("currency") == "CAD" else value
 
 
-def lot_matches(lot: dict[str, Any], f: dict[str, Any], *, strict: bool = True) -> bool:
+def lot_matches(lot: dict[str, Any], f: dict[str, Any], *, level: int = 2) -> bool:
+    """
+    level 2: строгие фильтры (марка, модель, год, топливо, объём, привод, КПП, пробег, день, бюджет)
+    level 1: марка, модель, год, топливо
+    level 0: только марка/модель (или любой лот, если марка ANY)
+    """
     title = str(lot.get("title") or "").upper()
 
     make = str(f.get("make") or "ANY").upper()
@@ -195,18 +200,21 @@ def lot_matches(lot: dict[str, Any], f: dict[str, Any], *, strict: bool = True) 
 
     min_year = parse_min_year(f.get("year")) if str(f.get("year") or "ANY") != "ANY" else None
     year = _to_int(lot.get("year"))
-    if min_year and year and year < min_year:
+    if level >= 1 and min_year and year and year < min_year:
         return False
-
-    if not strict:
-        return True
 
     fuel_f = f.get("fuel") or "ANY"
     fuel = lot.get("fuel") or ""
-    if fuel_f == "ev" and fuel and fuel != "electric":
-        return False
-    if fuel_f == "gas" and fuel and fuel not in ("gasoline", "hybrid"):
-        return False
+    if level >= 1:
+        if fuel_f == "ev" and fuel and fuel != "electric":
+            return False
+        if fuel_f == "hybrid" and fuel and fuel != "hybrid":
+            return False
+        if fuel_f == "gas" and fuel and fuel not in ("gasoline", "hybrid"):
+            return False
+
+    if level < 2:
+        return True
 
     vol_f = f.get("volume") or "ANY"
     if vol_f in VOLUME_BUCKETS:
@@ -235,11 +243,11 @@ def lot_matches(lot: dict[str, Any], f: dict[str, Any], *, strict: bool = True) 
     ts = lot.get("sale_ts")
     if day_f != "ANY" and ts:
         delta_h = (float(ts) - time.time()) / 3600.0
-        if day_f == "today" and not (-24 <= delta_h <= 36):
+        if day_f == "today" and not (-48 <= delta_h <= 72):
             return False
-        if day_f == "tomorrow" and not (12 <= delta_h <= 60):
+        if day_f == "tomorrow" and not (-24 <= delta_h <= 96):
             return False
-        if day_f == "3days" and not (-24 <= delta_h <= 96):
+        if day_f == "3days" and not (-48 <= delta_h <= 144):
             return False
 
     budget_f = str(f.get("budget") or "ANY")
@@ -288,7 +296,12 @@ class LotParserService:
 
     def _headers(self, url: str, is_json: bool = False, post: bool = False) -> dict[str, str]:
         host = (urlparse(url).netloc or "").lower()
-        referer = "https://www.copart.ca/" if "copart.ca" in host else "https://www.copart.com/"
+        if "iaai.com" in host:
+            referer = "https://www.iaai.com/"
+        elif "copart.ca" in host:
+            referer = "https://www.copart.ca/"
+        else:
+            referer = "https://www.copart.com/"
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -479,48 +492,52 @@ class LotParserService:
                 return lots
         return []
 
-    async def fetch_bidfax_lots(self, site_key: str, filters: dict[str, Any], limit: int = MAX_LOTS) -> list[dict[str, Any]]:
+    async def _search_duckduckgo_lots(
+        self,
+        site_key: str,
+        query: str,
+        filters: dict[str, Any],
+        limit: int = MAX_LOTS,
+    ) -> list[dict[str, Any]]:
+        """Резервный поиск карточек лотов через DuckDuckGo HTML (когда Copart/IAAI/Bidfax режут запросы)."""
         site = AUCTION_SITES.get(site_key, AUCTION_SITES["copart_us"])
-        make = str(filters.get("make") or "ANY").upper()
-        model = str(filters.get("model") or "ANY").upper()
-        year = parse_min_year(filters.get("year")) if str(filters.get("year") or "ANY") != "ANY" else None
-
-        parts = [p for p in (make if make != "ANY" else "", model if model != "ANY" else "", str(year) if year else "") if p]
-        query = " ".join(parts).strip() or "tesla model y"
-
-        html_text = await self._bidfax_page(query)
-        if not html_text:
+        domain = site["domain"].removeprefix("www.")
+        ddg_q = f"site:{domain} {query}".strip()
+        resp = await self._get(f"https://html.duckduckgo.com/html/?q={quote_plus(ddg_q)}", timeout=8.0)
+        if resp is None or resp.status_code != 200 or not resp.text:
             return []
 
-        soup = BeautifulSoup(html_text, "html.parser")
+        soup = BeautifulSoup(resp.text, "html.parser")
+        year = parse_min_year(filters.get("year")) if str(filters.get("year") or "ANY") != "ANY" else None
+        make = str(filters.get("make") or "ANY").upper()
+        model = str(filters.get("model") or "ANY").upper()
+
         lots: list[dict[str, Any]] = []
-        seen_urls: set[str] = set()
+        seen: set[str] = set()
 
-        for img in soup.find_all("img"):
-            src = str(img.get("src") or img.get("data-src") or "").strip()
-            low = src.lower()
-            if not src.startswith("http") or "logo" in low:
+        for a in soup.select("a.result__a"):
+            href = str(a.get("href") or "").strip()
+            if "uddg=" in href:
+                m_uddg = re.search(r"uddg=([^&]+)", href)
+                if m_uddg:
+                    href = unquote(m_uddg.group(1))
+            if not href.startswith("http"):
                 continue
-            if not any(k in low for k in ("copart", "iaai", "bidfax", "cs.copart", "vis.iaai")):
-                continue
-            if src in seen_urls:
-                continue
-            seen_urls.add(src)
 
-            alt = str(img.get("alt") or "").strip()
-            link_tag = img.find_parent("a", href=True)
-            href = str(link_tag["href"]) if link_tag else ""
-            if href and href.startswith("/"):
-                href = f"https://en.bidfax.info{href}"
+            title = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+            m_lot = re.search(r"/(?:lot|VehicleDetail)/(\d{6,10})", href, re.I) or re.search(r"\b(\d{7,10})\b", f"{href} {title}")
+            lot_no = m_lot.group(1) if m_lot else str(abs(hash(href)) % 10**8)
+            if lot_no in seen:
+                continue
+            seen.add(lot_no)
 
-            lot_no_match = re.search(r"(\d{7,10})", f"{href} {alt}")
-            lot_no = lot_no_match.group(1) if lot_no_match else str(abs(hash(src)) % 10**8)
-            title = alt or f"{year or ''} {make if make != 'ANY' else ''} {model if model != 'ANY' else ''}".strip() or f"Лот {lot_no}"
+            m_yr = re.search(r"\b(20\d{2}|199\d)\b", title)
+            lot_year = int(m_yr.group(1)) if m_yr else (year or 0)
 
             lots.append({
                 "lot_number": lot_no,
-                "title": title.upper(),
-                "year": year or 0,
+                "title": title.upper() or f"Лот {lot_no}",
+                "year": lot_year,
                 "make": "" if make == "ANY" else make,
                 "model": "" if model == "ANY" else model,
                 "auction": site["label"],
@@ -541,12 +558,92 @@ class LotParserService:
                 "location": "",
                 "vin": "",
                 "sale_ts": None,
-                "url": href or f"{site['search_url']}{quote_plus(query)}",
-                "image_url": src,
-                "images": [src],
+                "url": href,
+                "image_url": "",
+                "images": [],
                 "enriched": False,
             })
-            if len(lots) >= max(limit * 2, 6):
+            if len(lots) >= limit:
+                break
+
+        return lots
+
+    async def fetch_bidfax_lots(self, site_key: str, filters: dict[str, Any], limit: int = MAX_LOTS) -> list[dict[str, Any]]:
+        site = AUCTION_SITES.get(site_key, AUCTION_SITES["copart_us"])
+        make = str(filters.get("make") or "ANY").upper()
+        model = str(filters.get("model") or "ANY").upper()
+        year = parse_min_year(filters.get("year")) if str(filters.get("year") or "ANY") != "ANY" else None
+
+        parts = [p for p in (make if make != "ANY" else "", model if model != "ANY" else "", str(year) if year else "") if p]
+        queries = [" ".join(parts).strip()] if parts else []
+        if make != "ANY" and model != "ANY":
+            queries.append(f"{make} {model}")
+        if make != "ANY":
+            queries.append(make)
+        if not queries:
+            queries.append("copart")
+
+        lots: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+
+        for query in queries:
+            html_text = await self._bidfax_page(query)
+            if not html_text:
+                continue
+            soup = BeautifulSoup(html_text, "html.parser")
+            for img in soup.find_all("img"):
+                src = str(img.get("src") or img.get("data-src") or "").strip()
+                low = src.lower()
+                if not src.startswith("http") or "logo" in low:
+                    continue
+                if not any(k in low for k in ("copart", "iaai", "bidfax", "cs.copart", "vis.iaai")):
+                    continue
+                if src in seen_urls:
+                    continue
+                seen_urls.add(src)
+
+                alt = str(img.get("alt") or "").strip()
+                link_tag = img.find_parent("a", href=True)
+                href = str(link_tag["href"]) if link_tag else ""
+                if href and href.startswith("/"):
+                    href = f"https://en.bidfax.info{href}"
+
+                lot_no_match = re.search(r"(\d{7,10})", f"{href} {alt}")
+                lot_no = lot_no_match.group(1) if lot_no_match else str(abs(hash(src)) % 10**8)
+                title = alt or f"{year or ''} {make if make != 'ANY' else ''} {model if model != 'ANY' else ''}".strip() or f"Лот {lot_no}"
+
+                lots.append({
+                    "lot_number": lot_no,
+                    "title": title.upper(),
+                    "year": year or 0,
+                    "make": "" if make == "ANY" else make,
+                    "model": "" if model == "ANY" else model,
+                    "auction": site["label"],
+                    "site_key": site_key,
+                    "region": site["region"],
+                    "currency": site["currency"],
+                    "bid": 0,
+                    "buy_now": 0,
+                    "price": 0,
+                    "mileage_mi": 0,
+                    "fuel": "",
+                    "volume": None,
+                    "drive": "",
+                    "transmission": "",
+                    "damage": "",
+                    "condition": "",
+                    "run_and_drive": False,
+                    "location": "",
+                    "vin": "",
+                    "sale_ts": None,
+                    "url": href or f"{site['search_url']}{quote_plus(query)}",
+                    "image_url": src,
+                    "images": [src],
+                    "enriched": False,
+                })
+                if len(lots) >= max(limit * 2, 6):
+                    break
+            if len(lots) >= limit:
                 break
 
         return lots
@@ -554,7 +651,67 @@ class LotParserService:
     async def search_iaai(self, site_key: str, query: str, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         if filters is None:
             filters = {"site": site_key}
-        return await self.fetch_bidfax_lots(site_key, filters, limit=MAX_LOTS)
+        site = AUCTION_SITES.get(site_key, AUCTION_SITES["iaai_us"])
+        lots: list[dict[str, Any]] = []
+
+        # 1. Пробуем прямой поиск IAAI
+        search_url = f"{site['search_url']}{quote_plus(query)}"
+        resp = await self._get(search_url, timeout=8.0)
+        if resp is not None and resp.status_code == 200 and resp.text:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            seen: set[str] = set()
+            for a in soup.find_all("a", href=True):
+                href = str(a["href"])
+                m = re.search(r"/VehicleDetail/(\d{6,10})", href, re.I)
+                if not m:
+                    continue
+                lot_no = m.group(1)
+                if lot_no in seen:
+                    continue
+                seen.add(lot_no)
+                title = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip() or f"IAAI Лот {lot_no}"
+                full_url = href if href.startswith("http") else f"https://{site['domain']}{href}"
+                lots.append({
+                    "lot_number": lot_no,
+                    "title": title.upper(),
+                    "year": parse_min_year(filters.get("year")) or 0,
+                    "make": "" if str(filters.get("make") or "ANY") == "ANY" else str(filters["make"]).upper(),
+                    "model": "" if str(filters.get("model") or "ANY") == "ANY" else str(filters["model"]).upper(),
+                    "auction": site["label"],
+                    "site_key": site_key,
+                    "region": site["region"],
+                    "currency": site["currency"],
+                    "bid": 0,
+                    "buy_now": 0,
+                    "price": 0,
+                    "mileage_mi": 0,
+                    "fuel": "",
+                    "volume": None,
+                    "drive": "",
+                    "transmission": "",
+                    "damage": "",
+                    "condition": "",
+                    "run_and_drive": False,
+                    "location": "",
+                    "vin": "",
+                    "sale_ts": None,
+                    "url": full_url,
+                    "image_url": "",
+                    "images": [],
+                    "enriched": False,
+                })
+                if len(lots) >= MAX_LOTS:
+                    break
+            if lots:
+                return lots
+
+        # 2. Резерв через Bidfax
+        lots = await self.fetch_bidfax_lots(site_key, filters, limit=MAX_LOTS)
+        if lots:
+            return lots
+
+        # 3. Резерв через DuckDuckGo
+        return await self._search_duckduckgo_lots(site_key, query, filters, limit=MAX_LOTS)
 
     async def find_lots(self, filters: dict[str, Any], limit: int = MAX_LOTS) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         site_key = str(filters.get("site") or "copart_us")
@@ -585,6 +742,8 @@ class LotParserService:
                     live = await self.search_copart(site_key, make)
                 if not live:
                     live = await self.fetch_bidfax_lots(site_key, filters, limit=limit)
+                if not live:
+                    live = await self._search_duckduckgo_lots(site_key, query, filters, limit=limit)
             else:
                 live = await self.search_iaai(site_key, query, filters)
         except Exception:
@@ -594,24 +753,23 @@ class LotParserService:
         if live:
             meta["live_ok"] = True
             await asyncio.to_thread(set_lot_cache_many, live)
-            matched = [l for l in live if lot_matches(l, filters, strict=True)]
-            matched.sort(key=lambda l: (l.get("sale_ts") is None, l.get("sale_ts") or 0))
-            add(matched)
-
-            if len(result) < limit:
-                relaxed = [l for l in live if lot_matches(l, filters, strict=False)]
-                relaxed.sort(key=lambda l: (l.get("sale_ts") is None, l.get("sale_ts") or 0))
-                add(relaxed)
+            for lvl in (2, 1, 0):
+                if len(result) >= limit:
+                    break
+                matched = [l for l in live if lot_matches(l, filters, level=lvl)]
+                matched.sort(key=lambda l: (l.get("sale_ts") is None, l.get("sale_ts") or 0))
+                add(matched)
 
         if len(result) < limit:
             try:
-                cached = await asyncio.to_thread(get_cached_lots, 400, 7 * 86400)
+                cached = await asyncio.to_thread(get_cached_lots, 400, 14 * 86400)
             except Exception:
                 logger.exception("Не вдалося прочитати кеш лотів")
                 cached = []
-            add([l for l in cached if l.get("site_key") == site_key and lot_matches(l, filters, strict=True)])
-            if len(result) < limit:
-                add([l for l in cached if l.get("site_key") == site_key and lot_matches(l, filters, strict=False)])
+            for lvl in (2, 1, 0):
+                if len(result) >= limit:
+                    break
+                add([l for l in cached if l.get("site_key") == site_key and lot_matches(l, filters, level=lvl)])
 
         return result[:limit], meta
 
