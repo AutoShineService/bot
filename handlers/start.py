@@ -51,7 +51,6 @@ from keyboards import (
 )
 from services.parser import parser
 from texts import (
-    GENERIC_ERROR_TEXT,
     HELP_TEXT,
     HOW_IT_WORKS_TEXT,
     WELCOME_TEXT,
@@ -93,10 +92,9 @@ FIELD_TO_KEY = {
     "day": "auction_day", "bn": "budget",
 }
 
-TOKEN_RE = re.compile(r"^[A-Z0-9][A-Z0-9 .\-/]{0,29}$")
+EN_MAKE_RE = re.compile(r"^[A-Z0-9][A-Z0-9 .\-/]{0,29}$")
+CYRILLIC_RE = re.compile(r"[А-Яа-яЁёІіЇїЄєҐґ]")
 
-
-# ------------------------------------------------------------ навігація по кроках
 
 def _next_step(step: str, data: dict[str, Any]) -> str:
     nxt = STEP_ORDER[min(STEP_ORDER.index(step) + 1, len(STEP_ORDER) - 1)]
@@ -121,10 +119,10 @@ def _render(step: str, data: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]
     if step == "site":
         return step_text(n, "Оберіть майданчик (США зверху, Канада знизу):"), site_kb()
     if step == "make":
-        return step_text(n, "Яка марка? Оберіть кнопкою або введіть текстом (англійською)."), makes_kb()
+        return step_text(n, "Яка марка? Оберіть кнопкою або натисніть <b>«Ввести марку (EN)»</b>."), makes_kb()
     if step == "model":
         make = str(data.get("make") or "")
-        return step_text(n, f"Модель для <b>{html.escape(make)}</b>? Оберіть кнопкою або введіть текстом."), models_kb(make)
+        return step_text(n, f"Модель для <b>{html.escape(make)}</b>? Оберіть кнопкою або введіть англійською."), models_kb(make)
     if step == "year":
         return step_text(n, "Роки випуску: від якого року? Оберіть кнопкою або введіть рік (наприклад, 2019)."), years_kb()
     if step == "fuel":
@@ -187,9 +185,6 @@ def _filters_from_data(data: dict[str, Any]) -> dict[str, Any]:
         "budget": data.get("budget") or "ANY",
     }
 
-
-# ------------------------------------------------------------ команди та кнопки меню
-# (зареєстровані ПЕРШИМИ, щоб працювати з будь-якого стану)
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
@@ -289,8 +284,6 @@ async def btn_hot_lots(message: Message, state: FSMContext) -> None:
         await message.answer("Хочете підібрати під свої параметри? Натисніть «🚗 Шукати авто».")
 
 
-# ------------------------------------------------------------ майстер: кнопки
-
 @router.callback_query(F.data == "wiz:restart")
 async def cb_wiz_restart(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
@@ -342,6 +335,16 @@ async def cb_wiz_pick(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.message:
         return
 
+    if field == "make" and value == "CUSTOM":
+        await state.set_state(WizardStates.waiting_make_text)
+        await _edit_step(
+            callback.message,
+            "✍️ Введіть марку авто <b>виключно англійською мовою</b> (наприклад: <code>PORSCHE</code>, <code>RIVIAN</code>, <code>LUCID</code>).\n"
+            "Для скасування — /cancel",
+            InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="wiz:back:make")]]),
+        )
+        return
+
     updates: dict[str, Any] = {FIELD_TO_KEY[field]: value}
     if field == "fuel":
         updates["volume"] = "ANY"
@@ -356,13 +359,15 @@ async def cb_wiz_pick(callback: CallbackQuery, state: FSMContext) -> None:
     await _goto(callback.message, state, _next_step(step, data), edit=True)
 
 
-# ------------------------------------------------------------ майстер: текстові відповіді
-
 @router.message(WizardStates.waiting_make_text, F.text, ~F.text.startswith("/"))
 async def msg_wiz_make(message: Message, state: FSMContext) -> None:
-    make = re.sub(r"\s+", " ", message.text or "").strip().upper()
-    if not TOKEN_RE.match(make):
-        await message.answer("Введіть назву марки англійською, наприклад <b>MAZDA</b>, або оберіть кнопкою.")
+    raw = re.sub(r"\s+", " ", message.text or "").strip()
+    if CYRILLIC_RE.search(raw):
+        await message.answer("❗ Марку потрібно ввести <b>виключно англійською</b> (наприклад, <code>PORSCHE</code> або <code>RIVIAN</code>).")
+        return
+    make = raw.upper()
+    if not EN_MAKE_RE.match(make):
+        await message.answer("Введіть коректну назву марки англійською, наприклад <b>PORSCHE</b>.")
         return
     await state.update_data(make=make, model="ANY")
     data = await state.get_data()
@@ -371,8 +376,12 @@ async def msg_wiz_make(message: Message, state: FSMContext) -> None:
 
 @router.message(WizardStates.waiting_model_text, F.text, ~F.text.startswith("/"))
 async def msg_wiz_model(message: Message, state: FSMContext) -> None:
-    model = re.sub(r"\s+", " ", message.text or "").strip().upper()
-    if not TOKEN_RE.match(model):
+    raw = re.sub(r"\s+", " ", message.text or "").strip()
+    if CYRILLIC_RE.search(raw):
+        await message.answer("❗ Модель краще ввести <b>англійською</b>, наприклад <code>CAYENNE</code> або <code>R1S</code>.")
+        return
+    model = raw.upper()
+    if not EN_MAKE_RE.match(model):
         await message.answer("Введіть модель англійською, наприклад <b>CX-5</b>, або оберіть кнопкою.")
         return
     await state.update_data(model=model)
@@ -401,8 +410,6 @@ async def msg_wiz_budget(message: Message, state: FSMContext) -> None:
     await _finalize(message, message.from_user.id if message.from_user else None, state, delete_source=False)
 
 
-# ------------------------------------------------------------ пошук і видача
-
 async def _find_and_send(
     message: Message,
     user_id: int | None,
@@ -425,12 +432,14 @@ async def _find_and_send(
     except Exception:
         logger.exception("Не вдалося зберегти лоти в кеш")
 
+    sent = 0
     for lot in final:
         try:
             await send_lot_card(message, lot, user_id, album=True)
+            sent += 1
         except Exception:
             logger.exception("Не вдалося надіслати картку лоту %s", lot.get("lot_number"))
-    return len(final), meta
+    return sent, meta
 
 
 async def _finalize(message: Message, user_id: int | None, state: FSMContext, *, delete_source: bool) -> None:
@@ -456,35 +465,36 @@ async def _finalize(message: Message, user_id: int | None, state: FSMContext, *,
     await _safe_delete(wait)
 
     if count >= MIN_LOTS:
+        header = "🤝 <b>Підбір готовий</b>"
         status = f"Підібрано <b>{count}</b> {plural_variants(count)} за вашими параметрами."
     elif count > 0:
+        header = "🤝 <b>Підбір готовий</b>"
         status = (
             f"Знайдено лише <b>{count}</b> {plural_variants(count)} за вашими параметрами — показано всі, що є. "
             "Менеджер може підібрати більше варіантів."
         )
     else:
+        header = "ℹ️ <b>Автоматична видача порожня</b>"
         status = (
-            "😕 За цими параметрами зараз нічого не знайдено. Спробуйте змінити фільтри "
+            "😕 Зараз аукціон не віддав лоти по API/пошуку для цього запиту. Відкрийте майданчик за кнопкою нижче "
             "або залиште заявку менеджеру — підберемо вручну."
         )
 
     note = ""
     if not meta.get("live_supported", True):
         note = (
-            "\n\nℹ️ Автоматичний пошук по IAAI поки недоступний — показано лише лоти зі збереженої бази. "
-            "Повний список дивіться за кнопкою нижче."
+            "\n\nℹ️ Автоматичний пошук по IAAI працює через резервне джерело — "
+            "повний список дивіться за кнопкою нижче."
         )
     elif not meta.get("live_ok", True) and count == 0:
-        note = "\n\nℹ️ Аукціон тимчасово не відповідає. Спробуйте за кілька хвилин."
+        note = "\n\nℹ️ Аукціон тимчасово не відповідає або обмежує запити. Спробуйте за кілька хвилин."
 
-    text = f"🤝 <b>Підбір готовий</b>\n\n{human_summary(filters)}\n\n{status}{note}"
+    text = f"{header}\n\n{human_summary(filters)}\n\n{status}{note}"
     await message.answer(
         text,
         reply_markup=search_result_kb(build_search_url(filters), site_label, car_label, found=count > 0),
     )
 
-
-# ------------------------------------------------------------ обране
 
 @router.callback_query(F.data == "fav:save_filter")
 async def cb_fav_save_filter(callback: CallbackQuery) -> None:
@@ -509,8 +519,6 @@ async def cb_fav_del(callback: CallbackQuery) -> None:
         await asyncio.to_thread(remove_favorite, int(raw_id), user.id)
         await _edit_step(callback.message, "Видалено з обраного.", InlineKeyboardMarkup(inline_keyboard=[]))
 
-
-# ------------------------------------------------------------ VIN / лот / калькулятор (стани)
 
 @router.message(WizardStates.waiting_lot_or_vin, F.text, ~F.text.startswith("/"))
 async def process_lot_or_vin(message: Message, state: FSMContext) -> None:
@@ -549,8 +557,6 @@ async def process_calc_lot(message: Message, state: FSMContext) -> None:
         return
     await send_calc_breakdown(message, lot)
 
-
-# ------------------------------------------------------------ підписки
 
 @router.message(Command("watch"))
 async def cmd_watch(message: Message, command: CommandObject) -> None:
