@@ -21,8 +21,6 @@ router = Router(name="search")
 logger = logging.getLogger(__name__)
 
 
-# ------------------------------------------------------------ відправка картки з фото
-
 async def _try_send_photo(message: Message, photo, caption: str, kb) -> bool:
     try:
         if len(caption) <= 1024:
@@ -31,7 +29,7 @@ async def _try_send_photo(message: Message, photo, caption: str, kb) -> bool:
             await message.answer_photo(photo=photo)
             await message.answer(caption, reply_markup=kb)
         return True
-    except Exception as exc:  # Telegram не зміг завантажити фото — пробуємо інший спосіб
+    except Exception as exc:
         logger.info("Не вдалося надіслати фото: %s", exc)
         return False
 
@@ -59,7 +57,6 @@ async def _try_send_album(message: Message, photos: list, caption: str, kb) -> b
 
 
 async def send_lot_card(message: Message, lot: dict, user_id: int | None = None, *, album: bool = False) -> None:
-    """Фото зверху (або альбом 3–4 фото для підбору), під ним повна інформація та кнопки."""
     lot_no = str(lot.get("lot_number") or "")
     saved = False
     if user_id and lot_no:
@@ -99,10 +96,7 @@ async def send_lot_card(message: Message, lot: dict, user_id: int | None = None,
     await message.answer(caption, reply_markup=kb)
 
 
-# ------------------------------------------------------------ пошук лоту / VIN
-
 async def resolve_lot(raw: str) -> tuple[dict | None, str, str]:
-    """Повертає (лот, номер лоту, домен). Спершу кеш, потім живий запит."""
     lot_id, domain = parser.extract_lot_number(raw)
     if not lot_id:
         return None, "", domain
@@ -196,8 +190,6 @@ async def send_calc_breakdown(message: Message, lot: dict) -> None:
         reply_markup=lead_manager_kb(f"Вітаю! Цікавить розрахунок по лоту {lot.get('lot_number')} ({title})."),
     )
 
-
-# ------------------------------------------------------------ обробники
 
 @router.message(Command("lot"))
 async def cmd_lot(message: Message) -> None:
