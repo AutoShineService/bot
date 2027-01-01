@@ -9,7 +9,13 @@ def build_bidfax_url(lot: dict[str, Any]) -> str:
     query = str(lot.get("lot_number") or "").strip()
     if not query:
         query = " ".join(
-            str(p) for p in (lot.get("year") or "", lot.get("make") or "", lot.get("model") or "") if p
+            str(p)
+            for p in (
+                lot.get("year") or "",
+                lot.get("make") or "",
+                lot.get("model") or ""
+            )
+            if p
         ).strip() or str(lot.get("title") or "").strip()
     if not query:
         return "https://en.bidfax.info/"
@@ -36,7 +42,10 @@ def calculate_ukraine_turnkey(
     currency: str = "USD",
 ) -> dict[str, int]:
     is_cad = currency.upper() == "CAD"
-    price_usd = int(round(lot_price * CAD_TO_USD)) if is_cad else int(lot_price)
+    price_usd = (
+        int(round(lot_price * CAD_TO_USD))
+        if is_cad else int(lot_price)
+    )
 
     auction_fee = max(450, int(round(price_usd * 0.08 + 350)))
     shipping = 1650 if region.upper() == "US" else 1950
@@ -49,10 +58,19 @@ def calculate_ukraine_turnkey(
     else:
         volume = float(volume_l or 2.0)
         duty = int(round(price_usd * 0.10))
-        age = max(1, min(15, datetime.now().year - int(year or datetime.now().year - 5)))
+        age = max(
+            1,
+            min(
+                15,
+                datetime.now().year
+                - int(year or datetime.now().year - 5)
+            )
+        )
         base_rate = 50.0 if volume <= 3.0 else 100.0
         excise = int(round(base_rate * volume * age))
-        vat = int(round((price_usd + auction_fee + duty + excise) * 0.20))
+        vat = int(round(
+            (price_usd + auction_fee + duty + excise) * 0.20
+        ))
 
     customs_total = duty + excise + vat
     total = price_usd + auction_fee + shipping + broker_cert + customs_total
